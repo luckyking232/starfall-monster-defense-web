@@ -388,11 +388,12 @@ export class MeshProjectiles {
     const { live, history } = this;
     live.clear();
     for (const model of models) {
-      const { path, instance, scale } = model;
+      const { path, instance } = model;
       const layers = this.graphics.prefabs[path];
       if (!layers || instance === undefined) continue;
       live.add(instance);
-      if (scale.x && scale.y && scale.z && layers.some(layer => layer.particle?.world || layer.trailMesh)) {
+      const sampleVisible = 'sampleVisible' in model ? model.sampleVisible : model.scale.x && model.scale.y && model.scale.z;
+      if (sampleVisible && layers.some(layer => layer.particle?.world || layer.trailMesh)) {
         this.modelHistory(model, layers);
       }
     }

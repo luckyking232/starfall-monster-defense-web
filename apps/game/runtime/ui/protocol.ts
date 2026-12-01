@@ -144,8 +144,11 @@ export interface UiVisualPacketMessage extends Envelope {
 export interface UiWorldPublication {
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
-  publicationKind?: BattlePublishMode;
+  publicationKind?: 'full' | 'pose';
   publishedAt?: number;
+  packetKind?: 'step-pose' | 'source-journal';
+  wireBytes?: number;
+  stepPoseCost?: { bytes: number; captureMs: number; copyMs: number; sourceMs?: number; decodeMs?: number };
 }
 
 export interface UiWorldPacketMessage extends Envelope, UiWorldPublication {
@@ -214,11 +217,14 @@ export interface UiInitRequest {
   clockWake?: 'message' | 'timer';
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
+  sourcePosePackets?: boolean;
+  sourceFullPackets?: boolean;
   semanticDamage?: boolean;
   damageCommands?: boolean;
   linearCatapult?: boolean;
   buffDispatch?: UiBuffDispatch;
   compactWorldPackets?: boolean;
+  trailHistoryDelta?: boolean;
   worldPacketPool?: boolean;
 }
 

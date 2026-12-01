@@ -30,9 +30,11 @@ PlayerPrefsUtil={GetInt=function(key,default) return __HostCall('prefs.get',key,
 PLAYER_PREF_ENUM={MINI_GAME_BATTLE_SPEED='speed'}
 PLAYER_PREF_DEFAULT_VALUE={MINI_GAME_BATTLE_SPEED=1}
 LoginData.gameTimescale=1
+local boundarySnapshot=false
 LoginData.SetTimeScale=function(value)
   if LoginData.gameTimescale==value then return end
   LoginData.gameTimescale=value
+  boundarySnapshot=true
   __HostCall('battle.clock',value,MiniGameBattleControl.curFixedFrame or 0)
 end
 SoundUtil={SetSfxSpeedInBattle=function(speed) __HostCall('audio.speed',speed) end, PlayLastMusic=noop,
@@ -48,13 +50,23 @@ local effectLifetimes=__JsonDecode(__HostCall('native.effectLifetimes'))
 local function fixedFrame() return MiniGameBattleControl.curFixedFrame or 0 end
 local compactWorld=__WebCompactWorld
 local publishIntermediatePose=__WebPublishIntermediatePose
-local animationStarts=publishIntermediatePose and setmetatable({},{__mode='k'})
+local publishStepPose=__WebPublishStepPose
+local publishSourcePose=__WebPublishSourcePose
+local publishSourceFull=__WebPublishSourceFull
+local lastFullFrame
+local encodeStepPose=publishStepPose and not publishSourcePose and newStepPoseEncoder()
+local encodeSourcePose=publishSourcePose and newSourcePoseWire()
+local animationStarts=(publishIntermediatePose or publishStepPose) and setmetatable({},{__mode='k'})
 local trailPaths=compactWorld and __JsonDecode(__HostCall('native.trailModels'))
+local trailHistoryDelta=compactWorld and __WebTrailHistoryDelta==true
+local deltaTrails,deltaTrailAges
 local visualRows,recordedEffects={}, {}
 local recordVisual,sampleTrails,flushVisuals
 local hadTrails,visualSequence=false,0
+local poseJournal
 local function trackEffect(object)
   effects[object.instance]=object
+  if poseJournal then poseJournal.effect(object,true) end
   if compactWorld and not recordedEffects[object.instance] then
     recordedEffects[object.instance]=true
     recordVisual('effect-begin',object)
@@ -67,11 +79,13 @@ local function destroyObject(obj)
   end
   obj.destroyed=true
   effects[obj.instance]=nil
+  if poseJournal then poseJournal.effect(obj,false) end
 end
 local function clearEffects()
   for _,obj in pairs(effects) do
     if compactWorld and recordedEffects[obj.instance] then recordVisual('effect-end',obj) end
     obj.destroyed=true
+    if poseJournal then poseJournal.effect(obj,false) end
   end
   effects={}
   if compactWorld and flushVisuals then flushVisuals() end
@@ -87,18 +101,50 @@ EffectUtil={SetAutoDestroyCallback=function(object,callback)
     object.onComplete=callback
     trackEffect(object)
   end,
-  Overturn=function(effect,flip) effect.flipped=flip end}
+  Overturn=function(effect,flip)
+    effect.flipped=flip
+    if poseJournal then poseJournal.model(effect) end
+  end}
 SoundManager={ClearTempBanks=noop}
 BattleResourceManager={SetBattleRootScale=noop,ClearBattleResource=clearEffects,
   DestroyGameObject=function(_,obj) destroyObject(obj) end,
   AddGameObject=function(_,obj,x,y,z,sx,sy,sz)
     obj.transform.localPosition=vector(x,y,z)
     obj.transform.localScale=scale(sx or 1,sy or 1,sz or 1)
+    if poseJournal then poseJournal.model(obj) end
   end}
 local prefabs=__JsonDecode(__HostCall('native.models'))
 ResourceManager={}
 local resourceInstance=0
 local transformOwners=setmetatable({},{__mode='k'})
+if __WebUsePoseJournal then
+  poseJournal=newPoseJournal(animationStarts,transformOwners,not publishSourcePose)
+  __WebPoseUnit=function(unit) poseJournal.unit(unit) end
+  __WebPoseBullet=function(bullet) poseJournal.bullet(bullet) end
+  __WebPoseAlias=function(position) poseJournal.alias(position) end
+  __WebPoseModel=function(model) poseJournal.model(model) end
+  __WebSourcePoseCounters=function(reset) return __JsonEncode(poseJournal.counters(reset)) end
+  local scene=MiniGameBattleSceneMgr
+  local addUnit,removeUnit,addBullet,removeBullet=scene.AddUnit,scene.RemoveUnit,scene.AddBullet,scene.RemoveBullet
+  function scene.AddUnit(...)
+    local unit=addUnit(...)
+    poseJournal.addUnit(unit)
+    return unit
+  end
+  function scene.RemoveUnit(unit)
+    removeUnit(unit)
+    poseJournal.removeUnit(unit)
+  end
+  function scene.AddBullet(...)
+    local bullet=addBullet(...)
+    poseJournal.addBullet(bullet)
+    return bullet
+  end
+  function scene.RemoveBullet(bullet)
+    removeBullet(bullet)
+    poseJournal.removeBullet(bullet)
+  end
+end
 local transformMetatable={__newindex=function(transform,key,value)
   rawset(transform,key,value)
   if key=='parent' and transformOwners[value] then
@@ -119,7 +165,10 @@ function ResourceManager.Instantiate(path)
   resourceInstance=resourceInstance+1
   local object={path=path,worldPath=worldPath,instance=resourceInstance,bornFrame=fixedFrame(),
     transform={localPosition=vector(),localScale=scale(1,1,1)}, sockets=sockets, animator=animator,
-    SetActive=function(self,visible) self.visible=visible end,
+    SetActive=function(self,visible)
+      self.visible=visible
+      if poseJournal then poseJournal.model(self) end
+    end,
     GetComponentInChildren=function(_,kind) if kind=='Animator' then return animator end end,
     Get3DPositionToUIPosition=function(self,camera)
       local p=self.transform.localPosition
@@ -129,21 +178,30 @@ function ResourceManager.Instantiate(path)
   -- Original Lua recursively copies unit tables, so keep transform ownership outside them.
   transformOwners[object.transform]=object
   setmetatable(object.transform,transformMetatable)
+  if poseJournal then poseJournal.model(object) end
   return object
 end
 ResourceManager.DestroyGameObject=destroyObject
 LuaUtil={FindChild=function(obj,key) return obj.sockets[key] end, ChangeLayer=noop,
-  SetLocalPos=function(obj,x,y,z) obj.transform.localPosition=vector(x,y,z) end,
+  SetLocalPos=function(obj,x,y,z)
+    obj.transform.localPosition=vector(x,y,z)
+    if poseJournal then poseJournal.model(obj) end
+  end,
   SetScale=function(obj,x,y,z,multiply)
     local s=obj.transform.localScale
     if multiply then x,y,z=x*s.x,y*s.y,z*s.z end
     obj.transform.localScale=scale(x,y,z)
+    if poseJournal then poseJournal.model(obj) end
   end,
-  SetChildrenOrderInLayer=function(obj,n) obj.order=n end,
+  SetChildrenOrderInLayer=function(obj,n)
+    obj.order=n
+    if poseJournal then poseJournal.model(obj) end
+  end,
   PlayAnimator=function(obj,state)
     if obj then
       obj.animation=state;obj.animationTime=0
       if animationStarts then animationStarts[obj]=fixedFrame() end
+      if poseJournal then poseJournal.model(obj) end
     end
   end}
 SortingHelper=require('SortingHelper')
@@ -211,11 +269,16 @@ local originalInit=MiniGameBattleMgr.InitBattle
 function MiniGameBattleMgr.InitBattle(args)
   if MiniGameBattleCamera.enabled and not MiniGameBattleControl.isOver then return end
   pendingGameMs=nil
+  lastFullFrame,boundarySnapshot=nil,true
   clearEffects()
   if compactWorld then
     visualRows,recordedEffects={}, {}
     hadTrails,visualSequence=false,0
   end
+  if encodeStepPose then encodeStepPose=newStepPoseEncoder() end
+  if encodeSourcePose then encodeSourcePose=newSourcePoseWire() end
+  if poseJournal then poseJournal=newPoseJournal(animationStarts,transformOwners,not publishSourcePose) end
+  if trailHistoryDelta then deltaTrails,deltaTrailAges={}, {} end
   __HostCall('battle.init',args.stageId,args.stress==true)
   math.randomseed(__HostCall('rng.seed'),args.stageId)
   originalInit(args)
@@ -227,16 +290,16 @@ function MiniGameBattleMgr.SendBattleOverMsg(stageId,param)
     win=param.isBattleWin,loss=param.isBattleLoss,wave=param.wave,kills=param.killCount}))
   if skipResult~=true then sendResult(stageId,param) end
 end
-local function worldPose(obj,rulePositions,pixelsPerUnit)
+local function worldPose(obj,rulePositions,pixelsPerUnit,owners)
   if not obj or obj.destroyed or obj.visible==false then return nil end
   local transform=obj.transform
   local position,size,right=transform.localPosition,transform.localScale,transform.right
   local source=rulePositions and rulePositions[obj]
   if source then position=vector(source.x/pixelsPerUnit,source.y/pixelsPerUnit,source.z/pixelsPerUnit) end
   if obj.flipped then size=vector(-size.x,size.y,size.z) end
-  local parent=transformOwners[transform.parent]
+  local parent=(owners or transformOwners)[transform.parent]
   if parent then
-    local parentPosition,parentSize,parentRight=worldPose(parent,rulePositions,pixelsPerUnit)
+    local parentPosition,parentSize,parentRight=worldPose(parent,rulePositions,pixelsPerUnit,owners)
     if not parentPosition then return nil end
     local cos,sin=1,0
     if parentRight then
@@ -249,7 +312,7 @@ local function worldPose(obj,rulePositions,pixelsPerUnit)
     if right then right=vector(right.x*cos-right.y*sin,right.x*sin+right.y*cos,right.z)
     else right=parentRight end
   end
-  return position,size,right
+  return position,size,right,not parent and source
 end
 local function modelState(obj,rulePositions,pixelsPerUnit)
   local position,size,right=worldPose(obj,rulePositions,pixelsPerUnit)
@@ -289,16 +352,63 @@ if compactWorld then
     end
     return '['..table.concat(parts,',')..']'
   end
-  local function append(kind,subject,data)
+  local function append(kind,subject,data,extra)
     visualSequence=visualSequence+1
-    visualRows[#visualRows+1]={kind,fixedFrame(),visualSequence,subject,data}
+    visualRows[#visualRows+1]={kind,fixedFrame(),visualSequence,subject,data,extra}
   end
   recordVisual=function(kind,object)
     append(kind,object.instance,modelState(object) or false)
   end
+  local function sameCoordinate(a,b)
+    return a==b and (a~=0 or 1/a==1/b)
+  end
+  local function appendTrailDelta(world,positions,seen)
+    local changed,removed,ages={}, {}, {}
+    local frame,fps=fixedFrame(),BATTLE_CONFIG_ENUM.FIXED_FPS
+    for _,object in ipairs(world) do
+      local instance=object.instance
+      if seen[instance]==nil then
+        local position,size=worldPose(object,positions,MiniGameBattleScene.pixelsPerUnit)
+        seen[instance]=position and true or false
+        if position then
+          local path,born=object.worldPath,object.bornFrame
+          -- The renderer retains live instances even when a zero world scale blocks this sample.
+          local enabled=size.x~=0 and size.y~=0 and size.z~=0
+          local ageSteps=math.max(0,frame-born)
+          if not deltaTrailAges[ageSteps] then
+            deltaTrailAges[ageSteps]=true
+            ages[#ages+1]={ageSteps,ageSteps/fps}
+          end
+          local old=deltaTrails[instance]
+          local x,y,z=position.x,position.y,position.z
+          if not old or old[2]~=path or old[3]~=born then
+            local added={instance,path,born,enabled,x,y,z}
+            deltaTrails[instance]=added
+            changed[#changed+1]=added
+          elseif old[4]~=enabled or not sameCoordinate(old[5],x) or not sameCoordinate(old[6],y) or not sameCoordinate(old[7],z) then
+            deltaTrails[instance]={instance,path,born,enabled,x,y,z}
+            changed[#changed+1]={instance,enabled,x,y,z}
+          end
+        end
+      end
+    end
+    for instance in pairs(deltaTrails) do
+      if not seen[instance] then
+        removed[#removed+1]=instance
+        deltaTrails[instance]=nil
+      end
+    end
+    local hasTrails=next(deltaTrails)~=nil
+    if hasTrails or hadTrails then
+      table.sort(changed,function(a,b) return a[1]<b[1] end)
+      table.sort(removed)
+      append('trail-delta',removed,changed,ages)
+      hadTrails=hasTrails
+    end
+  end
   sampleTrails=function()
     -- FixedUpdate moves units and projectiles before the batch's UpdateDisplay writes their transforms.
-    local positions,world,seen,trails={}, {}, {}, {}
+    local positions,world,seen={}, {}, {}
     local function find(model,pos)
       if model then
         positions[model]=pos
@@ -312,6 +422,11 @@ if compactWorld then
     for _,effect in pairs(effects) do
       if trailPaths[effect.worldPath] then world[#world+1]=effect end
     end
+    if trailHistoryDelta then
+      appendTrailDelta(world,positions,seen)
+      return positions
+    end
+    local trails={}
     local function sample(object)
       if not seen[object.instance] then
         local model=modelState(object,positions,MiniGameBattleScene.pixelsPerUnit)
@@ -325,6 +440,7 @@ if compactWorld then
       append('trail-frame',trails)
       hadTrails=#trails>0
     end
+    return positions
   end
   flushVisuals=function()
     if #visualRows>0 then
@@ -372,16 +488,28 @@ local function advanceWorld(seconds)
       end
       if u.model and u.model.animation then
         u.model.animationTime=(u.model.animationTime or 0)+seconds*(u.modelTimeScale or 1)
+        if poseJournal then poseJournal.model(u.model) end
       end
     end
   end
   expireEffects()
 end
-local function collectWorld()
+local function collectWorld(advancedDisplay)
   local data,scene,control=MiniGameBattleData,MiniGameBattleScene,MiniGameBattleControl
   if not data.stageId or data.stageId==0 then return 'null' end
   if compactWorld then
     flushVisuals()
+    if publishSourceFull then
+      local frame=fixedFrame()
+      local useJournal=advancedDisplay and not boundarySnapshot and lastFullFrame~=nil and frame>lastFullFrame
+      lastFullFrame,boundarySnapshot=frame,false
+      if useJournal then
+        local batch=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,0)
+        __WebPackedBattleState=encodeSourcePose(batch,BATTLE_CONFIG_ENUM.FIXED_FPS,true)
+        return 'packed-journal'
+      end
+      -- SBP1 has no journal rows or dictionary. Leave pending changes for the next journal packet.
+    end
     __WebPackedBattleState=packBattleWorld(data,scene,control,worldPose,MiniGameBattleBackground.model,effects,BATTLE_CONFIG_ENUM.FIXED_FPS)
     return 'packed'
   end
@@ -401,17 +529,24 @@ local function collectWorld()
     data.curLevel or false,data.curExp or false,data.selfHp or false,data.selfMaxHp or false,data.speedIndex or false,
     control.isPause==true,units,modelState(MiniGameBattleBackground.model) or false,bullets,collectEffects()})
 end
-local function collectIntermediatePose(seconds)
+local function collectIntermediatePose(seconds,sourcePositions)
   local scene,control,data=MiniGameBattleScene,MiniGameBattleControl,MiniGameBattleData
-  local positions,scales={},{}
+  if encodeSourcePose then
+    local batch=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,seconds)
+    __WebPackedBattleState=encodeSourcePose(batch,BATTLE_CONFIG_ENUM.FIXED_FPS)
+    return
+  end
+  local positions,scales=sourcePositions or {},{}
   for _,unit in ipairs(scene.allUnit or {}) do
     if unit.model and unit.id and not unit:IsDestroy() then
-      positions[unit.model]=unit.position
+      if not sourcePositions then positions[unit.model]=unit.position end
       if unit.model.animation then scales[unit.model]=unit.modelTimeScale or 1 end
     end
   end
-  for _,bullet in ipairs(scene.allBullet or {}) do
-    if bullet.model then positions[bullet.model]=bullet.position end
+  if not sourcePositions then
+    for _,bullet in ipairs(scene.allBullet or {}) do
+      if bullet.model then positions[bullet.model]=bullet.position end
+    end
   end
   local fps=BATTLE_CONFIG_ENUM.FIXED_FPS
   local function pose(object)
@@ -424,11 +559,34 @@ local function collectIntermediatePose(seconds)
     local clipSeconds=math.min(seconds,math.max(0,fixedFrame()-(animationStarts[object] or object.bornFrame))/fps)
     return (object.animationTime or 0)+clipSeconds*scale
   end
+  if sourcePositions then
+    __WebPackedBattleState=encodeStepPose(data,scene,control,pose,MiniGameBattleBackground.model,effects,fps,time)
+    if poseJournal then
+      local delta=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,seconds)
+      local received=poseJournal.encode(delta,worldPose,fps)
+      if received~=__WebPackedBattleState then
+        local golden=__WebPackedBattleState
+        local first=1
+        while first<=math.min(#golden,#received) and golden:byte(first)==received:byte(first) do first=first+1 end
+        error('Source pose journal differs from golden at rule frame '..fixedFrame()..', byte '..first..' ('..#golden..' / '..#received..' bytes)')
+      end
+      __WebPackedBattleState=received
+    end
+    return
+  end
   __WebPackedBattleState=packBattleWorld(data,scene,control,pose,MiniGameBattleBackground.model,effects,fps,time)
   return 'packed-pose'
 end
+local function publishPose(seconds,positions)
+  local started=measureRules and __HostCall('battle.stepPoseStart')
+  flushVisuals()
+  local capture=encodeSourcePose and measureRules and __HostCall('battle.stepPoseStart')
+  collectIntermediatePose(seconds,positions)
+  __HostCall('battle.stepPose',started,capture)
+end
 local originalPause=MiniGameBattleControl.Pause
 function MiniGameBattleControl.Pause()
+  boundarySnapshot=true
   if pendingGameMs and fixed and not MiniGameBattleControl.isPause and not MiniGameBattleSceneMgr.IsBattleOver() then
     -- Only commit the part already executed before an external pause between slices.
     local completedMs=math.max(0,pendingGameMs-accumulator)
@@ -456,33 +614,46 @@ function __WebBattleTick(milliseconds)
     end
     gameMs=milliseconds*clockScale(foregroundScale)
   end
+  local displayed=false
   if fixed and not MiniGameBattleControl.isPause then
     if not continuing then accumulator=accumulator+gameMs end
     local step=1000/BATTLE_CONFIG_ENUM.FIXED_FPS
     local advanced=0
     while fixed and accumulator+0.000001>=step and not MiniGameBattleControl.isPause do
+      local previousFrame=publishStepPose and fixedFrame()
       accumulator=accumulator-step
       fixed()
       if measureRules then __HostCall('battle.ruleStep',fixedFrame()) end
-      if compactWorld then sampleTrails() end
+      local positions=compactWorld and sampleTrails()
       advanced=advanced+1
-      if advanced==stepBudget and fixed and not MiniGameBattleControl.isPause and accumulator+0.000001>=step then
-        pendingGameMs=gameMs
-        if compactWorld then flushVisuals() end
-        if publishIntermediatePose then return collectIntermediatePose(math.max(0,gameMs-accumulator)/1000) end
-        return ''
+      if fixed and not MiniGameBattleControl.isPause and accumulator+0.000001>=step then
+        if publishStepPose and fixedFrame()>previousFrame then
+          -- The final completed step already has the original full snapshot. Publish only true intervening poses.
+          publishPose(math.max(0,gameMs-accumulator)/1000,positions)
+        end
+        if advanced==stepBudget then
+          pendingGameMs=gameMs
+          if publishIntermediatePose and encodeSourcePose then
+            publishPose(math.max(0,gameMs-accumulator)/1000)
+            return ''
+          end
+          if compactWorld then flushVisuals() end
+          if publishIntermediatePose then return collectIntermediatePose(math.max(0,gameMs-accumulator)/1000) end
+          return ''
+        end
       end
     end
-    if display and not MiniGameBattleControl.isPause then display() end
+    if display and not MiniGameBattleControl.isPause then display(); displayed=true end
   else accumulator=0 end
   advanceWorld(fixed and not MiniGameBattleControl.isPause and gameMs/1000 or 0)
-  return collectWorld()
+  return collectWorld(displayed)
 end
-function __WebBattleSlice(milliseconds,limit,resume,historicalScale,uiMilliseconds,uiTimeScale)
+function __WebBattleSlice(milliseconds,limit,resume,historicalScale,uiMilliseconds,uiTimeScale,controlBoundary)
   if resume and pendingGameMs==nil then return 'null' end
   assert(resume or pendingGameMs==nil,'unfinished foreground tick')
   stepBudget,foregroundScale=limit,historicalScale
   uiMs,uiScale=uiMilliseconds,uiTimeScale
+  if controlBoundary then boundarySnapshot=true end
   local state=__WebBattleTick(milliseconds)
   stepBudget,foregroundScale=nil,nil
   uiMs,uiScale=nil,nil

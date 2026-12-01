@@ -1,6 +1,7 @@
 import type { RuleState } from '../engine/protocol';
 import type { NativeModel } from './native-world';
 import type { BattleRenderTransfer } from '../../runtime/ui/battle-packet';
+import type { ProjectedTrailSample } from '../../runtime/ui/battle-visual-history';
 
 export type EffectBatching = 'instanced' | 'legacy';
 type SnapshotPayload = { state: RuleState; packet?: never; packetBytes?: never } | { packet: ArrayBuffer; state?: never; packetBytes?: number };
@@ -21,7 +22,7 @@ export type BattleRenderReply =
 type Loan = Pick<BattleRenderTransfer, 'bytes' | 'recycle'>;
 type Snapshot = { state: RuleState; markerId?: number; packet?: ArrayBuffer; loan?: Loan };
 type HistoryModel = Pick<NativeModel, 'path' | 'instance' | 'age' | 'position' | 'scale'>;
-export type EffectHistoryFrame = readonly HistoryModel[];
+export type EffectHistoryFrame = readonly (HistoryModel | ProjectedTrailSample)[];
 export type EffectHistorySample = { fixedFrame: number; models: EffectHistoryFrame };
 
 function trackModels(state: RuleState): EffectHistoryFrame {

@@ -24,7 +24,9 @@ import type {
 } from '../../runtime/ui/protocol';
 import { UI_PROTOCOL, type UiHostMessage } from '../../runtime/ui/protocol';
 import { decodeBattlePacket } from '../../runtime/ui/battle-packet';
-import { readBattleVisualEvents } from '../../runtime/ui/battle-visual-history';
+import { BattleTrailDeltaDecoder, readBattleVisualEvents } from '../../runtime/ui/battle-visual-history';
+import { BattleStepPoseDecoder } from '../../runtime/ui/battle-step-pose';
+import { BattleSourcePoseDecoder, normalizeSourcePoseClock } from '../../runtime/ui/battle-source-pose-wire';
 import stageOracle from '../support/stage-outcomes.json';
 
 // 显式测试时间（仅测试用，不代表产品排期）：活动开始于 2023-11-14T22:13:20Z，
@@ -540,17 +542,22 @@ test('indexed buff dispatcher reports both live battle paths only after executio
   } finally { await host.dispose(); }
 }, 30000);
 
-test.each([false,true])('a born-and-destroyed effect survives the compact snapshot boundary (serialized=%s)', async serializedVisuals => {
+test.each([[false,false], [true,false], [true,true]])(
+  'a born-and-destroyed effect survives the compact snapshot boundary (serialized=%s, delta=%s)', async (serializedVisuals, trailHistoryDelta) => {
   const collector = new Collector();
   const io = nodeIo(), create = io.createLuaEngine;
   let lua!: LuaEngineLike;
   io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
-  const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, serializedVisuals, io });
-  const readHistory = () => serializedVisuals ? collector.byType('visual-packet').flatMap(packet => {
-    const events = readBattleVisualEvents(packet.rows);
-    expect(events.at(-1)?.sequence).toBe(packet.visualSequence);
-    return events;
-  }) : collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
+  const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, serializedVisuals, trailHistoryDelta, io });
+  const readHistory = () => {
+    if (!serializedVisuals) return collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
+    const decoder = new BattleTrailDeltaDecoder();
+    return collector.byType('visual-packet').flatMap(packet => {
+      const events = readBattleVisualEvents(packet.rows, decoder);
+      expect(events.at(-1)?.sequence).toBe(packet.visualSequence);
+      return events;
+    });
+  };
   try {
     await host.present(860, host.session, { kind: 'start-stress' });
     await finishIntro(collector, host);
@@ -583,6 +590,7 @@ test.each([false,true])('a born-and-destroyed effect survives the compact snapsh
     `);
     await host.present(861, host.session, { kind: 'tick', ms: 50 });
     const history = readHistory();
+    if (serializedVisuals) expect(collector.byType('visual-packet').some(packet => packet.rows.includes('["trail-delta",'))).toBe(trailHistoryDelta);
     const transient = history.filter(event => 'instance' in event && event.instance === instance);
     expect(transient).toMatchObject([
       { kind: 'effect-begin', frame: 0, model: { position: { x: 1, y: 2, z: 3 } } },
@@ -605,6 +613,62 @@ test.each([false,true])('a born-and-destroyed effect survives the compact snapsh
     expect(followup.sequence).toBe(expiration.sequence + 1);
   } finally { await host.dispose(); }
 }, 30000);
+
+test('projected trail samples match original Lua through a parent transform, zero scale, and disappearance', async () => {
+  async function run(trailHistoryDelta: boolean) {
+    const collector = new Collector();
+    const io = nodeIo(), create = io.createLuaEngine;
+    let lua!: LuaEngineLike;
+    io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+    const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, serializedVisuals: true, trailHistoryDelta, io });
+    try {
+      await host.present(992, host.session, { kind: 'start-stress' });
+      await finishIntro(collector, host);
+      const [instance, signedZeroInstance] = JSON.parse(String(await lua.doString(`
+        TrailParent=ResourceManager.Instantiate('effects/test.parent.prefab')
+        LuaUtil.SetLocalPos(TrailParent,5,6,7)
+        LuaUtil.SetScale(TrailParent,-2,3,4)
+        TrailParent.transform.right={x=0,y=1,z=0}
+        TrailChild=ResourceManager.Instantiate('assets/art/effects/prefab/ui_prefab/minigame/minigame022/minigame022_monster_appear.prefab')
+        LuaUtil.SetLocalPos(TrailChild,1,2,3)
+        TrailChild.transform.parent=TrailParent.transform
+        SignedZeroTrail=ResourceManager.Instantiate(TrailChild.worldPath)
+        LuaUtil.SetLocalPos(SignedZeroTrail,-0.0,0,0)
+        EffectUtil.SetAutoDestroyCallback(SignedZeroTrail,function() end)
+        return __JsonEncode({TrailChild.instance,SignedZeroTrail.instance})
+      `))) as [number, number];
+      await host.present(993, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('LuaUtil.SetLocalPos(SignedZeroTrail,0.0,0,0)');
+      await host.present(994, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('LuaUtil.SetScale(TrailParent,0,3,4)');
+      await host.present(995, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('LuaUtil.SetScale(TrailParent,-2,3,4); LuaUtil.SetLocalPos(TrailParent,10,6,7)');
+      await host.present(996, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('ResourceManager.DestroyGameObject(TrailChild)');
+      await host.present(997, host.session, { kind: 'tick', ms: 17 });
+      expect(collector.byType('visual-packet').some(packet => packet.rows.includes('["trail-delta",'))).toBe(trailHistoryDelta);
+      const decoder = new BattleTrailDeltaDecoder();
+      const history = collector.byType('visual-packet').flatMap(packet => readBattleVisualEvents(packet.rows, decoder))
+        .map(event => event.kind !== 'trail-frame' ? event : {
+          ...event, models: event.models.map(model => ({
+            instance: model.instance, path: model.path, position: model.position, age: model.age,
+            sampleVisible: 'sampleVisible' in model ? model.sampleVisible : Boolean(model.scale.x && model.scale.y && model.scale.z),
+          })),
+        });
+      const samples = history.flatMap(event => event.kind === 'trail-frame'
+        ? event.models.filter(model => model.instance === instance).map(model => ({ frame:event.frame, ...model })) : []);
+      expect(samples.map(sample => [sample.frame, sample.position, sample.sampleVisible])).toEqual([
+        [1, { x:-1, y:4, z:19 }, true], [2, { x:-1, y:4, z:19 }, true],
+        [3, { x:-1, y:6, z:19 }, false], [4, { x:4, y:4, z:19 }, true],
+      ]);
+      const zeros = history.flatMap(event => event.kind === 'trail-frame'
+        ? event.models.filter(model => model.instance === signedZeroInstance).map(model => model.position.x) : []);
+      expect(zeros).toStrictEqual([-0, 0, 0, 0, 0]);
+      return history;
+    } finally { await host.dispose(); }
+  }
+  expect(await run(true)).toStrictEqual(await run(false));
+}, 15000);
 
 test('pool return messages transfer ownership and ignore stale sessions', async () => {
   const collector = new Collector();
@@ -846,14 +910,20 @@ test('an intermediate pose uses native motion and animation time without running
 
 test('300-tier intermediate poses keep all full boundaries and original UI/audio stable', async () => {
   type Phase = 'fixed' | 'display' | 'ui-timers';
-  async function run(publishSteps: 2 | 4, publishMode: 'full' | 'pose') {
+  async function run(publishSteps: 2 | 4, publishMode: 'full' | 'pose' | 'step-pose', sourcePosePackets = false) {
     const collector = new Collector();
     const io = nodeIo(), create = io.createLuaEngine;
     let now = 0;
     let lua!: LuaEngineLike;
     io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
-    const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps, publishMode,
-      compactWorldPackets: true, io, monotonicNow: () => now });
+    const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps, publishMode, sourcePosePackets,
+      compactWorldPackets: true, ruleTelemetry: true, io, monotonicNow: () => now });
+    const decoder = new BattleStepPoseDecoder();
+    const source = new BattleSourcePoseDecoder();
+    const decode = (message: ReturnType<typeof collector.byType<'world-packet'>>[number]) =>
+      message.packetKind === 'step-pose' ? decoder.decode(message.packet, message.packetBytes) :
+        message.packetKind === 'source-journal' ? source.decode(message.packet, message.packetBytes) :
+          decodeBattlePacket(message.packet, message.packetBytes);
     const byPhase = Object.fromEntries((['fixed', 'display', 'ui-timers'] as const).map(phase =>
       [phase, { calls: 0, ms: 0, start: 0 }])) as Record<Phase, { calls: number; ms: number; start: number }>;
     const drain = async () => {
@@ -868,11 +938,13 @@ test('300-tier intermediate poses keep all full boundaries and original UI/audio
       await finishIntro(collector, host);
       now = 9000;
       await drain();
+      for (const packet of collector.byType('world-packet')) if (packet.packetKind) decode(packet);
       const dense = decodeBattlePacket(collector.byType('world-packet').at(-1)!.packet);
       expect(dense.fixedFrame).toBe(540);
       const live = dense.units.filter(unit => unit.camp === 2 && unit.stateName !== 'DEAD').length;
       expect(live).toBeGreaterThanOrEqual(295);
       collector.messages.length = 0;
+      if (sourcePosePackets) await lua.doString('return __WebSourcePoseCounters(true)');
       lua.global.set('__PhaseMark', (name: Phase, begin: boolean) => {
         const phase = byPhase[name];
         if (begin) phase.start = performance.now();
@@ -895,35 +967,311 @@ test('300-tier intermediate poses keep all full boundaries and original UI/audio
       await drain();
       const totalMs = performance.now() - start;
       const packets = collector.byType('world-packet');
-      const full = packets.filter(packet => packet.publicationKind === 'full').map(packet => createHash('sha256').update(new Uint8Array(packet.packet)).digest('hex'));
-      const poses = packets.filter(packet => packet.publicationKind === 'pose');
+      const fullPackets = packets.filter(packet => packet.publicationKind === 'full');
+      const full = fullPackets.map(packet => createHash('sha256').update(new Uint8Array(packet.packet)).digest('hex'));
+      const fullVisible = fullPackets.flatMap(packet => decode(packet).effects?.map(effect => effect.instance!) ?? []);
+      const decodeCosts: number[] = [];
+      const poses = new Map(packets.filter(packet => packet.publicationKind === 'pose').map(packet => {
+        const began = performance.now();
+        const state = decode(packet);
+        decodeCosts.push(performance.now() - began);
+        return [state.fixedFrame, state] as const;
+      }));
       const ordered = collector.messages.flatMap<UiEvent | UiOp[]>(message => {
         if (message.type === 'ops') return [message.ops];
-        if (message.type === 'event') return [message.event];
+        if (message.type === 'event' && message.event.name !== 'visual-history' && !message.event.name.startsWith('rule-'))
+          return [message.event];
         return [];
       });
+      const visual = collector.events().flatMap(event => event.name === 'visual-history' ? event.events : []);
       expect(decodeBattlePacket(packets.at(-1)!.packet).fixedFrame).toBe(600);
       const metrics = Object.fromEntries(Object.entries(byPhase).map(([name, row]) => [name, { calls: row.calls, ms: row.ms }]));
-      const profile = { publishSteps, publishMode, frames: [540, 600], live, totalMs, metrics,
-        fullPublications: full.length, posePublications: poses.length };
-      return { full, poses: poses.length, ordered, metrics, profile };
+      const journalRows = sourcePosePackets ? JSON.parse(String(await lua.doString('return __WebSourcePoseCounters(false)'))) : null;
+      const profile = { publishSteps, publishMode, sourcePosePackets, frames: [540, 600], live, totalMs, metrics,
+        fullPublications: full.length, posePublications: poses.size,
+        poseWireBytes: packets.filter(packet => packet.publicationKind === 'pose').map(packet => packet.packetBytes ?? packet.packet.byteLength),
+        stepPoseCost: packets.flatMap(packet => packet.stepPoseCost ? [packet.stepPoseCost] : []), decodeCosts };
+      return { full, fullVisible, poses, ordered, visual, metrics, profile, journalRows };
     } finally { await host.dispose(); }
   }
+  const journal = await run(4, 'step-pose', true);
   const baseline = await run(4, 'full');
   const candidate = await run(2, 'pose');
+  const pairJournal = await run(2, 'pose', true);
+  expect(pairJournal.journalRows.frames).toBe(15);
+  expect(pairJournal.full).toEqual(candidate.full);
+  expect(pairJournal.ordered).toEqual(candidate.ordered);
+  expect(pairJournal.visual).toEqual(candidate.visual);
+  expect(pairJournal.poses).toEqual(candidate.poses);
   expect(candidate.full).toEqual(baseline.full);
   expect(candidate.ordered).toEqual(baseline.ordered);
-  expect(candidate.poses).toBe(15);
+  expect(candidate.visual).toEqual(baseline.visual);
+  expect(candidate.poses.size).toBe(15);
   expect(candidate.metrics['display']?.calls).toBe(baseline.metrics['display']?.calls);
   expect(candidate.metrics['ui-timers']?.calls).toBe(baseline.metrics['ui-timers']?.calls);
   expect(candidate.metrics['fixed']?.calls).toBe(60);
+  const step = await run(4, 'step-pose');
+  expect(step.full).toEqual(baseline.full);
+  expect(step.ordered).toEqual(baseline.ordered);
+  expect(step.visual).toEqual(baseline.visual);
+  expect(step.poses.size).toBe(45);
+  expect([...step.poses.keys()]).toEqual(Array.from({ length: 60 }, (_, index) => 541 + index).filter(frame => frame % 4 !== 0));
+  for (const [frame, state] of candidate.poses) expect(step.poses.get(frame)).toEqual(state);
+  expect(step.metrics['display']?.calls).toBe(baseline.metrics['display']?.calls);
+  expect(step.metrics['ui-timers']?.calls).toBe(baseline.metrics['ui-timers']?.calls);
+  expect(step.metrics['fixed']?.calls).toBe(60);
+  expect(journal.full).toEqual(step.full);
+  expect(journal.ordered).toEqual(step.ordered);
+  expect(journal.visual).toEqual(step.visual);
+  expect([...journal.poses.keys()]).toEqual([...step.poses.keys()]);
+  for (const [frame, expected] of step.poses) expect(journal.poses.get(frame), `source pose frame ${frame}`).toEqual(expected);
+  expect(journal.journalRows.frames).toBe(45);
+  const journalOutput = process.env['STARFALL_SOURCE_POSE_EVIDENCE'];
+  if (journalOutput) {
+    const visible = (run: { fullVisible: number[]; poses: Map<number, RuleState> }) => new Set([...run.fullVisible,
+      ...[...run.poses.values()].flatMap(state => state.effects?.map(effect => effect.instance!) ?? [])]);
+    const two = visible(candidate), four = visible(baseline), one = visible(journal);
+    const begins = new Map<number, { frame: number; path: string | undefined }>();
+    const ended: { instance: number; born: number; ended: number; path: string | undefined; one: boolean; two: boolean; four: boolean; trail: boolean }[] = [];
+    const trail = new Set(journal.visual.flatMap(event => event.kind === 'trail-frame' ? event.models.map(effect => effect.instance!) : []));
+    for (const event of journal.visual) {
+      if (event.kind === 'effect-begin') begins.set(event.instance, { frame: event.frame, path: event.model?.path });
+      if (event.kind === 'effect-end') {
+        const begin = begins.get(event.instance);
+        if (begin && (!two.has(event.instance) || !four.has(event.instance))) ended.push({
+          instance: event.instance, born: begin.frame, ended: event.frame, path: begin.path ?? event.model?.path,
+          one: one.has(event.instance), two: two.has(event.instance), four: four.has(event.instance), trail: trail.has(event.instance),
+        });
+      }
+    }
+    writeFileSync(journalOutput, JSON.stringify({
+      reference: 'SPP1', candidate: 'SJP1', comparedFixedFrames: journal.profile.frames, liveMonsters: journal.profile.live,
+      fullPublications: journal.full.length, exactPosePublications: journal.poses.size,
+      uiAndAudioRecords: journal.ordered.length, visualHistoryEvents: journal.visual.length, rawJournalRows: journal.journalRows,
+      shortLived: { sameStep: ended.filter(effect => effect.born === effect.ended), differentSteps: ended.filter(effect => effect.born !== effect.ended) },
+      twoStepJournal: { captured: pairJournal.journalRows.frames, fullPublications: pairJournal.full.length,
+        uiAndAudioRecords: pairJournal.ordered.length, visualHistoryEvents: pairJournal.visual.length },
+      profiles: [step.profile, journal.profile, candidate.profile, pairJournal.profile],
+    }, null, 2));
+  }
   const profileOutput = process.env['STARFALL_PUBLISH_PROFILE_OUTPUT'];
   if (profileOutput) {
     const twoFull = await run(2, 'full');
     writeFileSync(profileOutput, JSON.stringify({ kind: 'cpu-only original Lua/host phase probes',
-      samples: [baseline.profile, candidate.profile, twoFull.profile] }, null, 2));
+      samples: [baseline.profile, candidate.profile, step.profile, twoFull.profile] }, null, 2));
   }
 }, 120000);
+
+test('source poses normalize the original Lua clock across exact ties', () => {
+  expect(normalizeSourcePoseClock(1 + 1 / 16384)).toBe(1.0000610351562);
+  expect(normalizeSourcePoseClock(-1 - 1 / 16384)).toBe(-1.0000610351562);
+  expect(normalizeSourcePoseClock(1 + 3 / 16384)).toBe(1.0001831054688);
+  expect(normalizeSourcePoseClock(-0)).toBe(0);
+});
+
+test('two-step source poses publish a journal only at the intermediate boundary', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 2,
+    publishMode: 'pose', sourcePosePackets: true, compactWorldPackets: true, ruleTelemetry: true, monotonicNow: () => now });
+  try {
+    await host.present(887, host.session, { kind: 'start-stress' });
+    await host.present(888, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    collector.messages.length = 0;
+    now = 200 / 3;
+    expect(await host.advanceBattle()).toBe(true);
+    expect(await host.advanceBattle()).toBe(false);
+    const packets = collector.byType('world-packet');
+    expect(packets.map(p => [p.publicationKind, p.packetKind])).toEqual([['pose', 'source-journal'], ['full', undefined]]);
+    const [pose, full] = packets;
+    expect(new BattleSourcePoseDecoder().decode(pose!.packet, pose!.packetBytes).fixedFrame).toBe(2);
+    expect(decodeBattlePacket(full!.packet, full!.packetBytes).fixedFrame).toBe(4);
+  } finally { await host.dispose(); }
+});
+
+test.each([
+  ['reference', false], ['oracle', false], ['wire', false], ['full-wire', false],
+  ['reference', true], ['full-wire', true],
+] as const)('one-step poses preserve attached trails and full boundaries (%s, delta=%s)', async (mode, trailHistoryDelta) => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let now = 0;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const sourcePosePackets = mode === 'wire' || mode === 'full-wire';
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishMode: 'step-pose',
+    sourcePoseJournal: mode === 'oracle', sourcePosePackets, sourceFullPackets: mode === 'full-wire',
+    compactWorldPackets: true, serializedVisuals: true, trailHistoryDelta, linearCatapult: true, buffDispatch: 'indexed', damageCommands: true,
+    ruleTelemetry: true, io, monotonicNow: () => now });
+  const decoder = sourcePosePackets ? new BattleSourcePoseDecoder() : new BattleStepPoseDecoder();
+  try {
+    await host.present(887, host.session, { kind: 'start-stress' });
+    await host.present(888, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    if (mode === 'full-wire') {
+      expect(await host.advanceBattle()).toBe(false);
+      const initial = collector.byType('world-packet').at(-1)!;
+      expect(initial.packetKind).toBeUndefined();
+      expect(decodeBattlePacket(initial.packet, initial.packetBytes).fixedFrame).toBe(0);
+    }
+    const instances = JSON.parse(String(await lua.doString(`
+      local catalog='assets/art/effects/prefab/ui_prefab/minigame/minigame022/'
+      local projectile=ResourceManager.Instantiate(catalog..'minigame022_20010_skill1_bullet.prefab')
+      local trail=ResourceManager.Instantiate(catalog..'minigame022_10000118_frost.prefab')
+      trail.transform.parent=projectile.transform
+      LuaUtil.SetLocalPos(trail,1,2,0)
+      local ratio=MiniGameBattleScene.pixelsPerUnit
+      local actor
+      for _,unit in ipairs(MiniGameBattleScene.allUnit) do
+        if unit.id and unit.model and unit.model.animator then actor=unit; break end
+      end
+      assert(actor,'fixture requires a native animated unit')
+      actor:SetFreeze(true)
+      local short
+      local bullet={model=projectile,position={x=0,y=0,z=0},inited=true,
+        Update=function(self)
+          local frame=MiniGameBattleControl.curFixedFrame
+          self.position.x=self.position.x+ratio
+          if frame==2 then
+            self.position.y=self.position.y+ratio
+            actor:SetFreeze(false)
+          end
+          if frame==3 then
+            self.position.z=ratio/16
+            short=ResourceManager.Instantiate(catalog..'minigame022_10000118_frost.prefab')
+            short.transform.parent=projectile.transform
+            ResourceManager.DestroyGameObject(short)
+          end
+          if __WebPoseBullet then __WebPoseBullet(self) end
+        end,
+        UpdateDisplay=function(self) LuaUtil.SetLocalPos(projectile,self.position.x/ratio+0.25,self.position.y/ratio,self.position.z/ratio) end}
+      local newBullet=MiniGameBattleBullet.NewBullet
+      MiniGameBattleBullet.NewBullet=function() bullet.uid=MiniGameBattleScene.unitGlobalIndex; return bullet end
+      MiniGameBattleSceneMgr.AddBullet()
+      MiniGameBattleBullet.NewBullet=function()
+        return {uid=MiniGameBattleScene.unitGlobalIndex,
+          Update=function(self)
+            if MiniGameBattleControl.curFixedFrame==2 then MiniGameBattleSceneMgr.RemoveBullet(self) end
+          end,
+          UpdateDisplay=function() end}
+      end
+      MiniGameBattleSceneMgr.AddBullet()
+      MiniGameBattleBullet.NewBullet=newBullet
+      return __JsonEncode({projectile=projectile.instance,trail=trail.instance,actor=actor.uid})
+    `)));
+    let receivedVisual = collector.byType('visual-packet').at(-1)?.visualSequence ?? 0;
+    const trailDecoder = new BattleTrailDeltaDecoder();
+    for (const packet of collector.byType('visual-packet')) readBattleVisualEvents(packet.rows, trailDecoder);
+    collector.messages.length = 0;
+    now = 200 / 3;
+    expect(await host.advanceBattle()).toBe(true);
+    expect(collector.byType('world-packet').map(packet => packet.packetKind)).toEqual(Array(2).fill(sourcePosePackets ? 'source-journal' : 'step-pose'));
+    expect(await host.advanceBattle()).toBe(false);
+    const packets = collector.byType('world-packet');
+    expect(packets.at(-1)?.packetKind).toBe(mode === 'full-wire' ? 'source-journal' : undefined);
+    const worlds = packets.map(packet => packet.packetKind ? decoder.decode(packet.packet, packet.packetBytes) :
+      decodeBattlePacket(packet.packet, packet.packetBytes));
+    expect(worlds.map(world => world.fixedFrame)).toEqual([1, 2, 3, 4]);
+    expect(worlds.map(world => world.bullets?.find(model => model.instance === instances.projectile)?.position))
+      .toEqual([{ x: 1, y: 0, z: 0 }, { x: 2, y: 1, z: 0 }, { x: 3, y: 1, z: 1 / 16 }, { x: 4.25, y: 1, z: 1 / 16 }]);
+    expect(worlds.map(world => world.effects?.find(model => model.instance === instances.trail)?.position))
+      .toEqual([{ x: 2, y: 2, z: 0 }, { x: 3, y: 3, z: 0 }, { x: 4, y: 3, z: 1 / 16 }, { x: 5.25, y: 3, z: 1 / 16 }]);
+    const actor = worlds.map(world => world.units.find(unit => unit.uid === instances.actor)?.model);
+    expect(actor[0]?.clip).toBeDefined();
+    expect(actor[0]!.time).toBe(actor[1]!.time);
+    expect(actor[2]!.time).toBeGreaterThan(actor[1]!.time);
+    const visual = collector.messages.flatMap(message => {
+      if (message.type === 'visual-packet') {
+        const events = readBattleVisualEvents(message.rows, trailDecoder);
+        expect(events[0]?.sequence).toBe(receivedVisual + 1);
+        expect(events.at(-1)?.sequence).toBe(message.visualSequence);
+        receivedVisual = message.visualSequence;
+        return events;
+      }
+      if (message.type === 'world-packet') expect(message.visualSequence).toBe(receivedVisual);
+      return [];
+    });
+    const short = visual.filter(event => event.frame === 3 && event.kind === 'effect-begin').at(-1);
+    if (short?.kind !== 'effect-begin') throw new Error('The fixture did not emit its transient effect');
+    expect(visual.some(event => event.frame === 3 && event.kind === 'effect-end' && event.instance === short.instance &&
+      event.sequence > short.sequence)).toBe(true);
+    expect(worlds[2]?.effects?.some(model => model.instance === short.instance)).toBe(false);
+    expect(packets.map(packet => packet.publicationKind)).toEqual(['pose', 'pose', 'pose', 'full']);
+    expect(packets.slice(0, 3).map(packet => packet.stepPoseCost?.bytes))
+      .toEqual(packets.slice(0, 3).map(packet => packet.packetBytes ?? packet.packet.byteLength));
+    expect(packets.every(packet => Number.isFinite(packet.stateAt))).toBe(true);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('full display journal resumes across standalone snapshots and resets on reentry', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishMode: 'pose', publishSteps: 2,
+    sourcePosePackets: true, sourceFullPackets: true, compactWorldPackets: true, ruleTelemetry: true,
+    monotonicNow: () => now });
+  let decoder = new BattleSourcePoseDecoder();
+  const advance = async () => {
+    collector.messages.length = 0;
+    while (await host.advanceBattle()) { /* Drain each continuation at the same monotonic boundary. */ }
+    return collector.byType('world-packet').map(message => ({ message, state: message.packetKind === 'source-journal' ?
+      decoder.decode(message.packet, message.packetBytes) : decodeBattlePacket(message.packet, message.packetBytes) }));
+  };
+  const start = async (request: number) => {
+    await host.present(request, host.session, { kind: 'start-stress' });
+    await host.present(request + 1, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+  };
+  const full = (rows: Awaited<ReturnType<typeof advance>>) => rows.filter(row => row.message.publicationKind === 'full').at(-1)!;
+  try {
+    await start(9200);
+    const pauseButton = pathOf(collector.lastOpen('MiniGameBattleUIWindow').tree, 'Main', 'Top', 'PauseBtn');
+    expect(full(await advance()).message.packetKind).toBeUndefined();
+    now = 200 / 3;
+    const active = full(await advance());
+    expect(active.message.packetKind).toBe('source-journal');
+    expect(active.state).toMatchObject({ fixedFrame: 4, paused: false });
+    const repeated = full(await advance());
+    expect(repeated.message.packetKind).toBeUndefined();
+    expect(repeated.state).toStrictEqual(active.state);
+
+    await host.runBattleControl(9202, 1, 'click', () => host.click(9202, host.session, pauseButton.id));
+    const resumeButton = pathOf(collector.lastOpen('MiniGameBattlePauseWindow').tree, 'Main', 'TouchScreenBtn');
+    now = 100;
+    const paused = full(await advance());
+    expect(paused.message.packetKind).toBeUndefined();
+    expect(paused.state).toMatchObject({ fixedFrame: 4, paused: true });
+    await host.runBattleControl(9203, 1, 'click', () => host.click(9203, host.session, resumeButton.id));
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({
+      battleEpoch: 1, inputSequence: 9203, timeScale: 2, applied: true,
+    });
+    now += 200 / 3;
+    const resumed = full(await advance());
+    expect(resumed.message.packetKind).toBeUndefined();
+    expect(resumed.state).toMatchObject({ fixedFrame: 8, paused: false });
+    now += 200 / 3;
+    const afterResume = full(await advance());
+    expect(afterResume.message.packetKind).toBe('source-journal');
+    expect(afterResume.state).toMatchObject({ fixedFrame: 12, paused: false });
+
+    await host.present(9204, host.session, { kind: 'finish-stress' });
+    await start(9205);
+    let staleInvoked = false;
+    await host.runBattleControl(9207, 1, 'click', async () => { staleInvoked = true; });
+    expect(staleInvoked).toBe(false);
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({
+      battleEpoch: 1, inputSequence: 9207, applied: false,
+    });
+    decoder = new BattleSourcePoseDecoder();
+    const initial = full(await advance());
+    expect(initial.message.battleEpoch).toBe(2);
+    expect(initial.message.packetKind).toBeUndefined();
+    now += 200 / 3;
+    const reopened = full(await advance());
+    expect(reopened.message).toMatchObject({ battleEpoch: 2, packetKind: 'source-journal' });
+    expect(reopened.state).toMatchObject({ fixedFrame: 4, paused: false });
+  } finally { await host.dispose(); }
+}, 30000);
 
 test('semantic damage production matches original normal, critical, heal and late playback operations', async () => {
   async function run(semanticDamage: boolean, animateHeal: boolean) {

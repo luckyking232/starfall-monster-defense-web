@@ -27,13 +27,25 @@ Windows 的实体屏幕计时使用 Desktop Duplication，读取专用测试窗�
 
 两场同机无界面复测都从 300 档开始，全程 2×，窗口内没有输入。旧版使用 `test@ae257a9` 的运行时并补记规则步和画布提交序号。优化版使用上述 WebGL2 候选参数，同时开启 `--damage-flatten 1 --linear-catapult 1 --buff-dispatch indexed`。在优化构建中切换 Canvas 可检查兼容性，复测原版基线应使用原运行时代码。
 
-| 十分钟结果 | 旧版 Canvas | 当前桌面候选 |
+| 十分钟结果 | 旧版 Canvas | 两步发布候选 |
 | --- | ---: | ---: |
 | 应用有效战场提交 | 3,806 张（6.34 张/秒） | 16,608 张（27.68 张/秒） |
 | 达到 30 次提交的整秒 | 0/600 | 189/600 |
 | 提交间隔 P99 | 296.8 ms | 115.6 ms |
 | 超过一秒的停顿 | 0 | 0 |
 | 规则实际完成／36,000 步 | 15,224（42.29%） | 32,708（90.86%） |
+
+### 每步发布真实姿态与拖尾变化
+
+在同一台 UHD 630 的第三场无界面 600 秒测试中，每次原规则步都可生成新的战场姿态。原显示更新仍在原生边界执行，完整帧读取更新后的模型变换和动画时间。拖尾按每个原规则步恢复各实例的位置、年龄和缩放采样条件。原窗口、短特效和声音继续按原来的顺序处理。
+
+本场应用提交 **24,488 张（40.81 张/秒）**，**568/600** 个整秒达到 30 次，间隔 P99 **81.0 ms**，最长间隔 229.4 ms，逾一秒停顿为零。规则完成 **34,805/36,000 步（96.68%）**。第一分钟为 3,599 步，最后一分钟为 3,144 步。整场原速率是 2×，没有中途输入。此构建距离 594 个达标秒还差 26 秒，规则欠账 P99 约 19.33 秒。
+
+```sh
+node scripts/benchmark-stress.cjs --submission-window --backend webgl --world-api webgl2 --world-batch instanced --battle-clock worker --clock-wake message --publish-steps 4 --publish-mode step-pose --world-packet compact --world-packet-pool 1 --source-pose-packets 1 --source-full-packets 1 --trail-history delta --damage-batch 1 --damage-commands 1 --damage-flatten 1 --linear-catapult 1 --buff-dispatch indexed --duration 600 --output test-results/desktop-source-trail
+```
+
+同种子 780 步对照逐项检查了 780 个发布状态和 8,005 条有序宿主消息，含 99,806 个按规则步还原的拖尾样本、12,750 条伤害及 5,864 条音效。该段世界传输由 18.02 降至 6.34 MB，视觉传输由 17.65 降至 1.29 MB。实测 17 个发布帧上共 5,644 次绘制的参数与全画幅像素一致。另在实际浏览器主动丢失战场与 HUD 的 WebGL 上下文，检查了原局重建、退出重进和存档。
 
 ## 已核实的改动
 

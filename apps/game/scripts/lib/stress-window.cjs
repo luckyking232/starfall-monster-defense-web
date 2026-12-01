@@ -254,6 +254,8 @@ function summarizePublicationCadence(records, { start, end }) {
   const byRuleSteps = {};
   const byKind = {};
   const caps = new Set();
+  const cost = { fullBytes: [], poseBytes: [], captureMs: [], sourceMs: [], copyMs: [], decodeMs: [],
+    poseReceiveMs: [], poseRuleToReceiveMs: [] };
   let previous;
   let publications = 0;
   let advancingPublications = 0;
@@ -265,14 +267,23 @@ function summarizePublicationCadence(records, { start, end }) {
       publications++;
       const kind = record.publicationKind ?? 'unclassified';
       byKind[kind] = (byKind[kind] ?? 0) + 1;
-      if (record.publishSteps !== undefined) caps.add(record.publishSteps);
+      if (Number.isFinite(record.wireBytes) && (kind === 'full' || kind === 'pose')) cost[`${kind}Bytes`].push(record.wireBytes);
+      for (const key of ['captureMs', 'sourceMs', 'copyMs', 'decodeMs']) {
+        if (Number.isFinite(record.stepPoseCost?.[key])) cost[key].push(record.stepPoseCost[key]);
+      }
+      if (kind === 'pose' && Number.isFinite(record.receivedAt)) {
+        cost.poseReceiveMs.push(record.receivedAt - record.at);
+        if (Number.isFinite(record.stateAt)) cost.poseRuleToReceiveMs.push(record.receivedAt - record.stateAt);
+      }
+      const cap = record.publishMode === 'step-pose' ? 1 : record.publishSteps;
+      if (cap !== undefined) caps.add(cap);
       if (previous && previous.battleEpoch === record.battleEpoch) {
         const steps = record.frame - previous.frame;
         if (steps >= 0) {
           byRuleSteps[steps] = (byRuleSteps[steps] ?? 0) + 1;
           maxRuleSteps = Math.max(maxRuleSteps ?? 0, steps);
           if (steps > 0) advancingPublications++;
-          if (steps > record.publishSteps) overCap++;
+          if (steps > cap) overCap++;
         }
       }
     }
@@ -280,7 +291,12 @@ function summarizePublicationCadence(records, { start, end }) {
   }
   const declaredCap = caps.size === 1 ? caps.values().next().value : null;
   const status = maxRuleSteps === null ? 'insufficient' : overCap ? 'over-cap' : 'observed';
-  return { status, publications, advancingPublications, declaredCap, maxRuleSteps, byRuleSteps, byKind, overCap };
+  const observedCost = Object.fromEntries(Object.entries(cost).filter(([, values]) => values.length).map(([key, values]) => {
+    values.sort((a, b) => a - b);
+    return [key, { count: values.length, p50: nearestRank(values, .5), p95: nearestRank(values, .95), p99: nearestRank(values, .99), max: values.at(-1) }];
+  }));
+  return { status, publications, advancingPublications, declaredCap, maxRuleSteps, byRuleSteps, byKind, overCap,
+    ...(Object.keys(observedCost).length && { cost: observedCost }) };
 }
 
 module.exports = { auditBenchmarkVariants, calibrateMonotonic, correlatePresentations, selectWindow, summarizeFrames,

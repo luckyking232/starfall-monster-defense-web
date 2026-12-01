@@ -3,6 +3,9 @@ import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from
 import { DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
 import { decodeBattleSnapshot } from './battle-snapshot';
 import { BATTLE_PACKET_LUA, copyRawBattlePacket, takeBattlePacket } from './battle-packet';
+import { BATTLE_STEP_POSE_LUA } from './battle-step-pose';
+import { adaptPoseJournalSource, BATTLE_POSE_JOURNAL_LUA } from './battle-pose-journal';
+import { BATTLE_SOURCE_POSE_WIRE_LUA } from './battle-source-pose-wire';
 import { BattlePacketPool } from './battle-packet-pool';
 import { readBattleVisualEvents } from './battle-visual-history';
 import { BATTLE_BASE, BATTLE_COMBAT, BATTLE_PLATFORM } from './battle';
@@ -60,10 +63,15 @@ export interface OriginalUiHostOptions {
   workerBattleClock?: boolean;
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
+  /** Diagnostic proof against the existing intermediate step packet. */
+  sourcePoseJournal?: boolean;
+  sourcePosePackets?: boolean;
+  sourceFullPackets?: boolean;
   semanticDamage?: boolean;
   damageCommands?: boolean;
   compactWorldPackets?: boolean;
   serializedVisuals?: boolean;
+  trailHistoryDelta?: boolean;
   worldPacketPool?: boolean;
   linearCatapult?: boolean;
   buffDispatch?: UiBuffDispatch;
@@ -364,7 +372,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let effectLifetimes = '{}';
   let trailModels = '{}';
   let tickBattle: ((ms: number) => string) | undefined;
-  let tickSlice: ((ms: number, stepBudget: number, resume: boolean, timeScale?: number, uiMs?: number, uiScale?: number) => string) | undefined;
+  let tickSlice: ((ms: number, stepBudget: number, resume: boolean, timeScale?: number, uiMs?: number, uiScale?: number,
+    controlBoundary?: boolean) => string) | undefined;
   let battleFrame: (() => number) | undefined;
   const preferences = new Map<string, number>();
   let nextSound = 0;
@@ -376,14 +385,20 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let advanceChooserAfterBattle = false;
   const ruleTelemetry = options.ruleTelemetry ? new RuleTelemetry(postEvent) : undefined;
   const publishSteps = options.publishSteps ?? (options.publishMode === 'pose' ? 2 : 4);
-  const publishMode = options.publishMode === 'pose' && options.compactWorldPackets && publishSteps === 2 ? 'pose' : 'full';
+  const publishMode = options.compactWorldPackets && ((options.publishMode === 'pose' && publishSteps === 2) ||
+    (options.publishMode === 'step-pose' && publishSteps === 4)) ? options.publishMode : 'full';
   const workerClock = options.workerBattleClock ? new WorkerBattleClock(publishSteps, publishMode) : undefined;
+  const stepPoses = workerClock?.publishMode === 'step-pose';
+  const sourcePoseDirect = (stepPoses || workerClock?.publishMode === 'pose') && options.sourcePosePackets === true;
+  const sourceFullDirect = sourcePoseDirect && options.sourceFullPackets === true;
+  const sourcePoseJournal = sourcePoseDirect || (stepPoses && options.sourcePoseJournal === true);
   const sequencedWorld = Boolean(workerClock || options.compactWorldPackets);
   const packetPool = options.compactWorldPackets && options.worldPacketPool ? new BattlePacketPool(8) : undefined;
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   let battleEpoch = 0;
   let nextBattleTick = 0;
   let unfinishedBattleTick = false;
+  let sourceFullControlBoundary = false;
   const hurtStacks = new Map<number, Set<FNode>>();
   const hurtPlaybacks = new Map<number, { popup: FNode; unit: number }>();
   let nextHurtPlayback = 0;
@@ -401,20 +416,34 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   function postEvent(event: UiEvent): void {
     post({ protocol: UI_PROTOCOL, session, type: 'event', event });
   }
-  function publication(publicationKind: BattlePublishMode = 'full') {
+  function publication(publicationKind: 'full' | 'pose' = 'full') {
     return { ...(workerClock && { publishSteps: workerClock.publishSteps, publishMode: workerClock.publishMode, publicationKind }),
       ...(ruleTelemetry && { publishedAt: performance.timeOrigin + performance.now() }) };
   }
+  function publishPackedWorld(kind: 'full' | 'pose', packetKind?: 'source-journal' | 'step-pose',
+    captureStartedAt?: number, sourceStartedAt?: number): void {
+    const copyStartedAt = captureStartedAt === undefined ? undefined : performance.now();
+    const loan = packetPool ? copyRawBattlePacket(lua!.global, source => packetPool.copy(source)) : undefined;
+    const packet = loan?.packet ?? takeBattlePacket(lua!.global);
+    const stepPoseCost = captureStartedAt === undefined || copyStartedAt === undefined ? undefined : {
+      bytes: loan?.bytes ?? packet.byteLength, captureMs: copyStartedAt - captureStartedAt, copyMs: performance.now() - copyStartedAt,
+      ...(sourceStartedAt !== undefined && { sourceMs: copyStartedAt - sourceStartedAt }),
+    };
+    options.postMessage({ protocol: UI_PROTOCOL, session, type: 'world-packet', packet,
+      battleEpoch, eventSequence: ++eventSequence, visualSequence,
+      ...(loan?.leaseId !== undefined && { leaseId: loan.leaseId, packetBytes: loan.bytes }),
+      ...(packetKind && { packetKind }), ...(stepPoseCost && { stepPoseCost }),
+      ...publication(kind),
+      stateAt: ruleTelemetry?.stateAt ?? performance.timeOrigin + monotonicNow() }, [packet]);
+  }
   function publishWorld(raw: string): void {
     ruleTelemetry?.flush();
+    if (raw === 'packed-journal') {
+      publishPackedWorld('full', 'source-journal');
+      return;
+    }
     if (raw === 'packed' || raw === 'packed-pose') {
-      const loan = packetPool ? copyRawBattlePacket(lua!.global, source => packetPool.copy(source)) : undefined;
-      const packet = loan?.packet ?? takeBattlePacket(lua!.global);
-      options.postMessage({ protocol: UI_PROTOCOL, session, type: 'world-packet', packet,
-        battleEpoch, eventSequence: ++eventSequence, visualSequence,
-        ...(loan?.leaseId !== undefined && { leaseId: loan.leaseId, packetBytes: loan.bytes }),
-        ...publication(raw === 'packed-pose' ? 'pose' : 'full'),
-        stateAt: ruleTelemetry?.stateAt ?? performance.timeOrigin + monotonicNow() }, [packet]);
+      publishPackedWorld(raw === 'packed' ? 'full' : 'pose');
       return;
     }
     const state = raw === '' ? null : decodeBattleSnapshot(raw);
@@ -926,6 +955,12 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       }
       case 'battle.ruleStep':
         ruleTelemetry?.completed(requireNumber(a, 'frame'));
+        return 0;
+      case 'battle.stepPoseStart': return performance.now();
+      case 'battle.stepPose':
+        ruleTelemetry?.flush();
+        publishPackedWorld('pose', sourcePoseDirect ? 'source-journal' : 'step-pose',
+          typeof a === 'number' ? a : undefined, typeof b === 'number' ? b : undefined);
         return 0;
       case 'battle.visualHistory': {
         if (options.serializedVisuals) {
@@ -1476,20 +1511,30 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         await loadVerified('assets/runtime/' + path, runtimeManifest.files[path]?.sha256))));
       for (const [i, script] of scripts.entries()) {
         const path = paths[i]!;
+        const source = sourcePoseJournal ? adaptPoseJournalSource(script, path) : script;
         if (path.endsWith('/MathUtil.lua')) await engine.doString('MathUtil=(function()\n' + script + '\nend)()');
         else if (path.endsWith('/source-derived-helpers.lua')) await engine.doString('local previous = ProtoEnum\n' + script + '\nfor k,v in pairs(previous) do ProtoEnum[k]=v end');
-        else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(script));
+        else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(source));
         else if ((options.timedBuffsOnly || options.buffDispatch === 'indexed') && path.endsWith('/MiniGameBattleBuffMgr.lua')) {
           await engine.doString(adaptTimedBattleBuffs(script, options.buffDispatch === 'indexed'));
         }
-        else await engine.doString(script);
+        else await engine.doString(source);
       }
       await engine.doString(UI_TIMERS_LUA);
       engine.global.set('__WebRuleTelemetry', options.ruleTelemetry === true);
+      engine.global.set('__WebTrailHistoryDelta', options.compactWorldPackets === true &&
+        options.serializedVisuals === true && options.trailHistoryDelta === true);
       engine.global.set('__WebWorkerBattleClock', options.workerBattleClock === true);
       if (workerClock?.publishMode === 'pose') engine.global.set('__WebPublishIntermediatePose', true);
+      if (workerClock?.publishMode === 'step-pose') engine.global.set('__WebPublishStepPose', true);
+      if (sourcePoseJournal) engine.global.set('__WebUsePoseJournal', true);
+      if (sourcePoseDirect) engine.global.set('__WebPublishSourcePose', true);
+      if (sourceFullDirect) engine.global.set('__WebPublishSourceFull', true);
       if (options.compactWorldPackets) engine.global.set('__WebCompactWorld', true);
-      await engine.doString(options.compactWorldPackets ? BATTLE_PACKET_LUA + BATTLE_PLATFORM : BATTLE_PLATFORM);
+      await engine.doString((options.compactWorldPackets ? BATTLE_PACKET_LUA : '') +
+        (workerClock?.publishMode === 'step-pose' && !sourcePoseDirect ? BATTLE_STEP_POSE_LUA : '') +
+        (sourcePoseDirect ? BATTLE_SOURCE_POSE_WIRE_LUA : '') +
+        (sourcePoseJournal ? BATTLE_POSE_JOURNAL_LUA : '') + BATTLE_PLATFORM);
       await engine.doString(BATTLE_PROJECTILE_OPTIMIZATION);
       if (options.linearCatapult) await engine.doString(REPORT_LINEAR_CATAPULT_USE);
       await engine.doString(BATTLE_UNIT_OPTIMIZATION);
@@ -1532,7 +1577,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       const batch = resume ? undefined : workerClock.take(now);
       if (!resume) nextBattleTick = now + WORKER_BATCH_MS;
       const raw = tickSlice!(batch?.milliseconds ?? 0, 2, resume, batch?.timeScale,
-        batch?.uiMilliseconds, batch?.uiScale);
+        batch?.uiMilliseconds, batch?.uiScale, sourceFullControlBoundary || undefined);
+      sourceFullControlBoundary = false;
       unfinishedBattleTick = raw === '' || raw === 'packed-pose';
       publishWorld(raw);
       await drain();
@@ -1543,7 +1589,12 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       if (!workerClock) return run();
       const applied = incomingEpoch === battleEpoch;
       const priorBoundary = lastControlBoundary;
-      if (applied) await run();
+      if (applied) {
+        if (sourceFullDirect && (control === 'click' || control === 'environment' || control === 'debug-level')) {
+          sourceFullControlBoundary = true;
+        }
+        await run();
+      }
       else post({ protocol: UI_PROTOCOL, session, type: 'settled', requestId });
       const boundary = lastControlBoundary !== priorBoundary ? lastControlBoundary : undefined;
       postEvent({ name: 'rule-control', battleEpoch: applied ? battleEpoch : incomingEpoch ?? 0,

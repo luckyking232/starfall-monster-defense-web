@@ -137,6 +137,31 @@ describe('OriginalUiClient', () => {
     await client.dispose();
   });
 
+  test('a new battle starts with an independent delta history and rejects stale rows', async () => {
+    const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
+    await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});
+    const worker = FakeWorker.instances[0]!;
+    const env = {protocol:UI_PROTOCOL, session:SESSION} as const;
+    const start = (battleEpoch: number) => worker.emit({...env, type:'event',
+      event:{name:'start-battle',battleEpoch,stageId:78000021,stress:true}});
+    const visual = (battleEpoch: number, visualSequence: number, rows: string) =>
+      worker.emit({...env, type:'visual-packet', battleEpoch, visualSequence, rows});
+    const received: UiHostMessage[] = [];
+    client.onMessage(message => received.push(message));
+    start(4);
+    visual(4,1,'[["trail-delta",1,1,[],[[6,"old",1,true,3,0,0]],[[0,0]]]]');
+    expect(() => visual(4,3,'[["trail-delta",2,3,[6],[],[]]]')).toThrow(/out-of-order/);
+    visual(4,2,'[["trail-delta",2,2,[],[],[[1,0.033333333333333]]]]');
+    start(5);
+    visual(4,3,'expired');
+    expect(() => visual(5,1,'[["trail-delta",1,1,[],[[6,true,3,0,0]],[]]]')).toThrow(/unknown trail/);
+    visual(5,1,'[["trail-delta",1,1,[],[[6,"new",1,true,4,0,0]],[[0,0]]]]');
+    expect(received.at(-1)).toMatchObject({type:'event',event:{name:'visual-history',battleEpoch:5,events:[
+      {kind:'trail-frame',frame:1,sequence:1,models:[{instance:6,path:'new',age:0,position:{x:4,y:0,z:0}}]},
+    ]}});
+    await client.dispose();
+  });
+
   test.each(['', '?buffDispatch=original', '?buffDispatch=indexed', '?buffDispatch=unknown'])(
     'selects the indexed buff dispatcher only on exact opt-in (%s)', async search => {
       const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');

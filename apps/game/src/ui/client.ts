@@ -6,9 +6,11 @@ import {
   type UiReadyMessage,
 } from '../../runtime/ui/protocol';
 import { decodeBattlePacket, rememberBattleRenderPacket, releasePendingBattleRenderPacket } from '../../runtime/ui/battle-packet';
+import { BattleStepPoseDecoder } from '../../runtime/ui/battle-step-pose';
+import { BattleSourcePoseDecoder } from '../../runtime/ui/battle-source-pose-wire';
 import type { RuleState } from '../engine/protocol';
 import type { BattlePublishMode, BattlePublishSteps } from '../platform/foreground-clock';
-import { BattleVisualJournal, readBattleVisualEvents } from '../../runtime/ui/battle-visual-history';
+import { BattleVisualJournal } from '../../runtime/ui/battle-visual-history';
 import { STAGES } from '../content/stages';
 import { isEndlessStorageEvent, isProgressStorageEvent, ProgressStore, type StorageLike } from '../platform/progress';
 import { localEventKey, scopedStorage } from '../platform/channel';
@@ -30,6 +32,8 @@ export interface OriginalUiInitOptions {
   workerBattleClock?: boolean;
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
+  sourcePosePackets?: boolean;
+  sourceFullPackets?: boolean;
   semanticDamage?: boolean;
   damageCommands?: boolean;
   compactWorldPackets?: boolean;
@@ -58,6 +62,8 @@ export class OriginalUiClient {
   private activeBattleEpoch: number | undefined;
   private lastWorldSequence = 0;
   private visualJournal: BattleVisualJournal | undefined;
+  private stepPoseDecoder: BattleStepPoseDecoder | undefined;
+  private sourcePoseDecoder: BattleSourcePoseDecoder | undefined;
   private pendingPacketState: RuleState | undefined;
   private workerBattleClock = false;
   private progressSlotId = '';
@@ -148,14 +154,13 @@ export class OriginalUiClient {
     if (this.session && message.session && message.session !== this.session) return;
     if (message.type === 'visual-packet') {
       if (message.battleEpoch !== this.activeBattleEpoch) return;
-      const events = readBattleVisualEvents(message.rows);
-      if (events.at(-1)?.sequence !== message.visualSequence) throw new Error('Incomplete battle visual history');
+      const events = (this.visualJournal ??= new BattleVisualJournal()).readPacket(message.rows, message.visualSequence);
       message = { protocol: UI_PROTOCOL, session: message.session, type: 'event',
         event: { name: 'visual-history', battleEpoch: message.battleEpoch, events } };
     }
     if (message.type === 'world-packet') {
       const { battleEpoch, eventSequence, visualSequence, stateAt, packet, packetBytes, leaseId, session,
-        publishSteps, publishMode, publicationKind, publishedAt } = message;
+        publishSteps, publishMode, publicationKind, publishedAt, packetKind, stepPoseCost } = message;
       const recycle = leaseId === undefined ? undefined : (returned: ArrayBuffer) => {
         if (!this.closed && returned.byteLength) this.worker.postMessage({
           protocol: UI_PROTOCOL, type: 'return-world-packet', session, leaseId, packet: returned,
@@ -165,13 +170,21 @@ export class OriginalUiClient {
         recycle?.(packet);
         return;
       }
-      const event = { name: 'world', state: decodeBattlePacket(packet, packetBytes), battleEpoch, eventSequence, stateAt,
+      const startedAt = stepPoseCost ? performance.now() : 0;
+      const state = packetKind === 'step-pose' ? (this.stepPoseDecoder ??= new BattleStepPoseDecoder()).decode(packet, packetBytes) :
+        packetKind === 'source-journal' ? (this.sourcePoseDecoder ??= new BattleSourcePoseDecoder()).decode(packet, packetBytes) :
+          decodeBattlePacket(packet, packetBytes);
+      const event = { name: 'world', state, battleEpoch, eventSequence, stateAt, wireBytes: packetBytes ?? packet.byteLength,
         ...(publishSteps !== undefined && { publishSteps }), ...(publishMode && { publishMode }),
-        ...(publicationKind && { publicationKind }), ...(publishedAt !== undefined && { publishedAt }) } as const;
+        ...(publicationKind && { publicationKind }), ...(publishedAt !== undefined && { publishedAt }),
+        ...(packetKind && { packetKind }), ...(stepPoseCost && { stepPoseCost: { ...stepPoseCost, decodeMs: performance.now() - startedAt } }) } as const;
       (this.visualJournal ??= new BattleVisualJournal()).associate(event.state, visualSequence);
       this.retirePendingPacket();
-      if (recycle) this.pendingPacketState = event.state;
-      rememberBattleRenderPacket(event.state, packet, packetBytes, recycle);
+      if (packetKind) recycle?.(packet);
+      else {
+        if (recycle) this.pendingPacketState = event.state;
+        rememberBattleRenderPacket(event.state, packet, packetBytes, recycle);
+      }
       this.lastWorldSequence = eventSequence;
       if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('starfall:compact-world', { detail: event }));
       message = { type: 'event', protocol: UI_PROTOCOL, session: message.session, event };
@@ -188,6 +201,8 @@ export class OriginalUiClient {
         this.retirePendingPacket();
         this.lastWorldSequence = 0;
         this.visualJournal = undefined;
+        this.stepPoseDecoder = undefined;
+        this.sourcePoseDecoder = undefined;
         if (event.battleEpoch !== undefined) this.battleEpoch = event.battleEpoch;
         this.stress = event.stress === true;
         this.endlessRun = event.stageId === ENDLESS_STAGE && !this.stress ? {
@@ -205,6 +220,8 @@ export class OriginalUiClient {
         this.activeBattleEpoch = undefined;
         this.retirePendingPacket();
         this.visualJournal = undefined;
+        this.stepPoseDecoder = undefined;
+        this.sourcePoseDecoder = undefined;
         this.endlessRun = null;
         this.stress = false;
       }
@@ -238,13 +255,16 @@ export class OriginalUiClient {
     this.retirePendingPacket();
     this.lastWorldSequence = 0;
     this.visualJournal = undefined;
+    this.stepPoseDecoder = undefined;
+    this.sourcePoseDecoder = undefined;
     this.workerBattleClock = options.workerBattleClock === true;
     this.endlessRun = null;
     this.stress = false;
     this.progressSlotId = this.progressStore.listSlots().activeSlotId;
     const progress = this.progressStore.load(this.progressSlotId);
     const query = typeof window === 'undefined' ? undefined : new URLSearchParams(window.location.search);
-    const publishMode = options.publishMode ?? (query?.get('publishMode') === 'pose' ? 'pose' : 'full');
+    const requestedMode = query?.get('publishMode');
+    const publishMode = options.publishMode ?? (requestedMode === 'pose' || requestedMode === 'step-pose' ? requestedMode : 'full');
     const querySteps = query?.get('publishSteps');
     const fields: Record<string, unknown> = {
       gameplay: options.gameplay === true,
@@ -254,6 +274,8 @@ export class OriginalUiClient {
       clockWake: query?.get('clockWake') === 'message' ? 'message' : 'timer',
       publishSteps: options.publishSteps ?? (querySteps === '4' ? 4 : querySteps === '2' || publishMode === 'pose' ? 2 : 4),
       publishMode,
+      sourcePosePackets: options.sourcePosePackets ?? query?.get('sourcePosePackets') === '1',
+      sourceFullPackets: options.sourceFullPackets ?? query?.get('sourceFullPackets') === '1',
       semanticDamage: options.semanticDamage ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('damageSemantic') === '1'),
       damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
@@ -262,6 +284,7 @@ export class OriginalUiClient {
       buffDispatch: query?.get('buffDispatch') === 'indexed' ? 'indexed' : 'original',
       compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
+      trailHistoryDelta: query?.get('trailHistory') === 'delta',
       worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacketPool') === '1'),
       activityStartStamp: options.activityStartStamp,

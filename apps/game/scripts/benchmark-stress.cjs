@@ -34,7 +34,10 @@ function options() {
     'clock-wake': {type:'string'},
     interpolate: {type:'string'},
     'publish-mode': {type:'string'},
+    'source-pose-packets': {type:'string'},
+    'source-full-packets': {type:'string'},
     'world-packet-pool': {type:'string'},
+    'trail-history': {type:'string'},
     'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'}, 'damage-commands': {type:'string'},
     'damage-flatten': {type:'string'},
     'linear-catapult': {type:'string'},
@@ -52,11 +55,14 @@ function options() {
       '                     [--battle-clock main|worker] [--world-batch legacy|instanced]',
       '                     [--clock-wake timer|message] (already-due Worker slice)',
       '                     [--publish-steps 2|4] (Worker clock publication cap)',
-      '                     [--publish-mode full|pose] (pose uses the Worker clock and compact packets)',
+      '                     [--publish-mode full|pose|step-pose] (pose modes use the Worker clock and compact packets)',
+      '                     [--source-pose-packets 0|1] (source journal for intermediate poses)',
+      '                     [--source-full-packets 0|1] (also journal advancing full display frames)',
       '                     [--interpolate 0|1] (shared DOM WebGL with Worker clock and publish cap 2)',
       '                     [--render-owner main|worker] [--world-packet legacy|compact]',
       '                     [--world-api webgl|webgl2]',
       '                     [--world-packet-pool 0|1] (with --world-packet compact)',
+      '                     [--trail-history original|delta] (with --world-packet compact)',
       '                     [--damage-batch 0|1] [--damage-semantic 0|1] [--damage-commands 0|1]',
       '                     [--damage-flatten 0|1] (with --damage-commands 1)',
       '                     [--linear-catapult 0|1] (original or linear Feinisi target selection)',
@@ -114,13 +120,16 @@ function options() {
     battleClock: variant('battle-clock', ['main', 'worker']),
     clockWake: variant('clock-wake',['timer','message']),
     publishSteps: variant('publish-steps', ['2', '4']),
-    publishMode: variant('publish-mode', ['full', 'pose']),
+    publishMode: variant('publish-mode', ['full', 'pose', 'step-pose']),
+    sourcePosePackets: variant('source-pose-packets', ['0', '1']),
+    sourceFullPackets: variant('source-full-packets', ['0', '1']),
     interpolate: variant('interpolate', ['0', '1']),
     worldBatch: variant('world-batch', ['legacy', 'instanced']),
     renderOwner: variant('render-owner', ['main', 'worker']),
     worldPacket: variant('world-packet', ['legacy', 'compact']),
     worldApi: variant('world-api', ['webgl', 'webgl2']),
     worldPacketPool: variant('world-packet-pool', ['0', '1']),
+    trailHistory: variant('trail-history', ['original', 'delta']),
     damageBatch: variant('damage-batch', ['0', '1']),
     damageSemantic: variant('damage-semantic', ['0', '1']),
     damageCommands: variant('damage-commands', ['0', '1']),
@@ -132,6 +141,15 @@ function options() {
     'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
   assert(variants.damageFlatten !== '1' || variants.damageCommands === '1',
     '--damage-flatten 1 requires --damage-commands 1');
+  assert(variants.publishMode !== 'step-pose' || (variants.battleClock === 'worker' && variants.worldPacket === 'compact' &&
+    variants.publishSteps !== '2'), '--publish-mode step-pose requires --battle-clock worker, --world-packet compact and a 4-step full boundary');
+  assert(variants.sourcePosePackets !== '1' || (variants.battleClock === 'worker' && variants.worldPacket === 'compact' &&
+    ['pose', 'step-pose'].includes(variants.publishMode) && !(variants.publishMode === 'pose' && variants.publishSteps === '4')),
+    '--source-pose-packets requires the compact Worker pose path');
+  assert(variants.sourceFullPackets !== '1' || variants.sourcePosePackets === '1',
+    '--source-full-packets 1 requires --source-pose-packets 1');
+  assert(variants.trailHistory === undefined || variants.worldPacket === 'compact',
+    '--trail-history requires --world-packet compact');
   assert(variants.interpolate !== '1' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
     variants.publishSteps === '2' && variants.renderOwner === undefined),
   '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
@@ -188,7 +206,9 @@ function installObserver({ recordPublications } = {}) {
     starts: [], closes: 0, choices: 0, hiddenTransitions: 0, scoreEvents: [], workerErrors: [],
     world: null, lastFrame: 0, maxOpponents: 0, loadout: null, battleClock: 'main', worldPacket: null,
     pooledWorldPackets: 0, returnedWorldPackets: 0,
-    publishSteps: null, publishMode: null, posePublications: 0,
+    publishSteps: null, publishMode: null, posePublications: 0, sourcePosePublications: 0,
+    fullPublications: 0, sourceFullPublications: 0,
+    trailHistory: null,
     buffDispatchUsage: { bullet: null, timed: null },
   };
   const publications = [];
@@ -258,6 +278,10 @@ function installObserver({ recordPublications } = {}) {
         if (data?.type === 'open' && data.window === 'MiniGameSkillChoiceWindow') observation.choices++;
         if (data?.type === 'error') observation.workerErrors.push({ code: data.code, message: data.message });
         if (data?.type === 'world-packet' && Number.isSafeInteger(data.leaseId)) observation.pooledWorldPackets++;
+        if (data?.type === 'visual-packet' && this.tracking && !observation.trailHistory) {
+          if (data.rows.includes('["trail-delta",')) observation.trailHistory = 'delta';
+          else if (data.rows.includes('["trail-frame",')) observation.trailHistory = 'original';
+        }
         if (data?.type !== 'event') return;
         const event = data.event;
         if (event.name === 'linear-catapult-used') observation.linearCatapultUsed = true;
@@ -271,7 +295,9 @@ function installObserver({ recordPublications } = {}) {
           observation.worldPacket = null;
           observation.publishSteps = null;
           observation.publishMode = null;
-          observation.posePublications = 0;
+          observation.sourcePosePublications = observation.posePublications = 0;
+          observation.sourceFullPublications = observation.fullPublications = 0;
+          observation.trailHistory = null;
           observation.pooledWorldPackets = observation.returnedWorldPackets = 0;
           observation.starts.push({ stageId: event.stageId, stress: event.stress });
           this.tracking = event.stress === true;
@@ -299,14 +325,20 @@ function installObserver({ recordPublications } = {}) {
       });
     }
 
-    observeWorld({ state, publishSteps, publishMode, publicationKind, publishedAt, battleEpoch, eventSequence, stateAt }, packet = 'legacy') {
+    observeWorld({ state, publishSteps, publishMode, publicationKind, publishedAt, battleEpoch, eventSequence, stateAt, wireBytes, stepPoseCost, packetKind }, packet = 'legacy') {
       observation.worldPacket = packet;
       if (publishSteps !== undefined) observation.publishSteps = String(publishSteps);
       if (publishMode !== undefined) observation.publishMode = publishMode;
-      if (publicationKind === 'pose') observation.posePublications++;
+      if (publicationKind === 'pose') {
+        observation.posePublications++;
+        if (packetKind === 'source-journal') observation.sourcePosePublications++;
+      } else if (publicationKind === 'full') {
+        observation.fullPublications++;
+        if (packetKind === 'source-journal') observation.sourceFullPublications++;
+      }
       if (recordPublications && Number.isFinite(publishedAt)) publications.push({ at: publishedAt,
         receivedAt: performance.timeOrigin + performance.now(), frame: state.fixedFrame, battleEpoch, eventSequence, stateAt,
-        publishSteps, publishMode, publicationKind });
+        publishSteps, publishMode, publicationKind, packetKind, wireBytes, ...(stepPoseCost && { stepPoseCost }) });
       this.speed = state.speedIndex;
       this.paused = state.paused;
       observation.lastFrame = state.fixedFrame;
@@ -356,9 +388,14 @@ function observePage() {
       renderer: canvas?.dataset.renderer, worldApi: canvas?.dataset.worldApi, worldBatch: canvas?.dataset.effectBatching,
       renderOwner: canvas ? canvas.dataset.renderOwner ?? 'dom-main' : undefined, worldTransport: canvas?.dataset.worldTransport,
       battleClock: observation.battleClock, worldPacket: observation.worldPacket,
+      trailHistory: observation.trailHistory,
       clockWake: observation.clockWake,
       publishSteps: observation.publishSteps,
-      publishMode: observation.publishMode === 'pose' && !observation.posePublications ? 'pose-unused' : observation.publishMode,
+      sourcePosePackets: observation.sourcePosePublications === 0 ? '0' :
+        observation.sourcePosePublications === observation.posePublications ? '1' : 'mixed',
+      sourceFullPackets: observation.sourceFullPublications > 0 ? '1' : '0',
+      publishMode: ['pose', 'step-pose'].includes(observation.publishMode) && !observation.posePublications ?
+        `${observation.publishMode}-unused` : observation.publishMode,
       interpolate: canvas ? canvas.dataset.interpolate ?? '0' : undefined,
       worldPacketPool: observation.pooledWorldPackets ? (observation.returnedWorldPackets ? '1' : 'no-returns') : '0',
       damageBatch: fgui?.dataset.damageBatch, damageSemantic: fgui?.dataset.damageSemantic, damageCommands: fgui?.dataset.damageCommands,

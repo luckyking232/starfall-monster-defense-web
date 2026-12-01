@@ -110,13 +110,16 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         ruleTelemetry: message.ruleTelemetry === true,
         workerBattleClock: message.workerBattleClock === true,
         ...(message.publishSteps === 2 || message.publishSteps === 4 ? { publishSteps: message.publishSteps } : {}),
-        publishMode: message.publishMode === 'pose' ? 'pose' : 'full',
+        publishMode: message.publishMode === 'pose' || message.publishMode === 'step-pose' ? message.publishMode : 'full',
+        sourcePosePackets: message.sourcePosePackets === true,
+        sourceFullPackets: message.sourceFullPackets === true,
         semanticDamage: message.semanticDamage === true,
         damageCommands: message.damageCommands === true,
         linearCatapult: message.linearCatapult === true,
         buffDispatch: message.buffDispatch === 'indexed' ? 'indexed' : 'original',
         compactWorldPackets: message.compactWorldPackets === true,
         serializedVisuals: message.compactWorldPackets === true,
+        trailHistoryDelta: message.trailHistoryDelta === true,
         worldPacketPool: message.worldPacketPool === true,
       });
       await host.init(requestId);

@@ -3,7 +3,7 @@ import { RULES_FPS } from '../engine/protocol';
 // At 1x a display batch admits at most two original rule steps (four at 2x).
 const MAX_BATCH_MS = 2 * 1000 / RULES_FPS;
 export type BattlePublishSteps = 2 | 4;
-export type BattlePublishMode = 'full' | 'pose';
+export type BattlePublishMode = 'full' | 'pose' | 'step-pose';
 
 interface Span {
   from: number;

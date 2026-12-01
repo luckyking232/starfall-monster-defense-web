@@ -369,7 +369,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
         publishedPose = posePair = undefined;
         continuePose = false;
       }
-      view.setTransitionTimeScale(event.state.paused ? 0 : event.state.speedIndex ?? 1);
+      if (!event.packetKind) view.setTransitionTimeScale(event.state.paused ? 0 : event.state.speedIndex ?? 1);
       if (pendingWorld && pendingWorld !== event.state) world?.remember?.(pendingWorld);
       pendingWorld = latestWorld = event.state;
       scheduleWorldFrame();

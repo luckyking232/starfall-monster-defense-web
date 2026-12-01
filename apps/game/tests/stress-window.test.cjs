@@ -206,3 +206,21 @@ test('publication cadence uses Worker frame deltas and preserves zero-advance me
   assert.equal(result.overCap, 1);
   assert.equal(result.status, 'over-cap');
 });
+
+test('step poses declare one authoritative step and retain observed encoding and decoding costs', () => {
+  const publications = [1, 2, 3, 4, 6].map(frame => ({
+    at: frame * 20, receivedAt: frame * 20 + 5, stateAt: frame * 20 - 4, frame, publishSteps: 4, publishMode: 'step-pose',
+    publicationKind: frame === 4 ? 'full' : 'pose', wireBytes: frame === 4 ? 240 : 60,
+    ...(frame !== 4 && { stepPoseCost: { bytes: 60, captureMs: frame, sourceMs: .5, copyMs: .1, decodeMs: .2 } }),
+  }));
+  const result = meter.summarizePublicationCadence(publications, { start: 20, end: 110 });
+  assert.equal(result.declaredCap, 1);
+  assert.equal(result.status, 'observed');
+  assert.deepEqual(result.cost.captureMs, { count: 3, p50: 2, p95: 3, p99: 3, max: 3 });
+  assert.equal(result.cost.fullBytes.p50, 240);
+  assert.equal(result.cost.poseBytes.p50, 60);
+  assert.equal(result.cost.sourceMs.p50, .5);
+  assert.equal(result.cost.poseReceiveMs.p50, 5);
+  assert.equal(result.cost.poseRuleToReceiveMs.p50, 9);
+  assert.equal(meter.summarizePublicationCadence(publications, { start: 20, end: 130 }).status, 'over-cap');
+});
