@@ -12,6 +12,7 @@ interface OffscreenProbe {
 
 declare global {
   var offscreenBattleProbe: OffscreenProbe;
+  var offscreenStressClock: { timerPending(): boolean; runTimer(): void; resumeWallTime(): void };
   interface Window {
     offscreenBattleSubmissions: number[];
     offscreenDirectEvidence: { uiPackets: number; directPublications: number; sourcePoses: number;
@@ -21,6 +22,72 @@ declare global {
       domWorldDraws: number; domWorldApi: string | null; fallbackPacketEpoch: number | null;
       fallbackReasons: string[]; workerFailures: string[]; workerErrors: string[] };
   }
+}
+
+async function installStressClock(page: Page) {
+  const rules = page.workers().find(worker => /\/ui-host-worker\.js$/.test(worker.url()));
+  if (!rules) throw new Error('Cannot control the stress clock without its native rules Worker');
+  await rules.evaluate(() => {
+    const scope: Window = self;
+    const nativeNow = performance.now.bind(performance);
+    const nativeSetTimeout = scope.setTimeout.bind(scope);
+    const nativeClearTimeout = scope.clearTimeout.bind(scope);
+    const onMessage = scope.onmessage;
+    let now: number | undefined;
+    let id = 0;
+    const timers = new Map<number, { at:number; run():void }>();
+    const resumedTimers = new Map<number, number>();
+    scope.onmessage = event => {
+      const request = event.data;
+      if (request?.type === 'presentation' && request.signal?.kind === 'presentation-ready') now ??= nativeNow();
+      onMessage?.call(scope, event);
+    };
+    performance.now = () => now ?? nativeNow();
+    scope.setTimeout = (handler, delay = 0, ...args) => {
+      if (now === undefined || typeof handler !== 'function') return nativeSetTimeout(handler, delay, ...args);
+      const timerId = --id;
+      timers.set(timerId, { at:now + delay, run:() => handler(...args) });
+      return timerId;
+    };
+    scope.clearTimeout = timerId => {
+      if (timerId === undefined || timers.delete(timerId)) return;
+      const resumed = resumedTimers.get(timerId);
+      resumedTimers.delete(timerId);
+      nativeClearTimeout(resumed ?? timerId);
+    };
+    globalThis.offscreenStressClock = {
+      timerPending: () => timers.size > 0,
+      runTimer() {
+        const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) throw new Error('No original rule timer was scheduled');
+        const [timerId, timer] = next;
+        timers.delete(timerId);
+        // Only a batch with an intervening fixed step can emit both a pose and a full packet.
+        now = Math.max(timer.at, (now ?? timer.at) + 1000 / 30);
+        timer.run();
+      },
+      resumeWallTime() {
+        if (now === undefined) throw new Error('The controlled rules clock has not started');
+        const held = now;
+        const resumedAt = nativeNow();
+        performance.now = () => held + nativeNow() - resumedAt;
+        scope.onmessage = onMessage;
+        scope.setTimeout = nativeSetTimeout;
+        for (const [timerId, timer] of timers) {
+          resumedTimers.set(timerId, nativeSetTimeout(() => {
+            resumedTimers.delete(timerId);
+            timer.run();
+          }, Math.max(0, timer.at - held)));
+        }
+        timers.clear();
+      },
+    };
+  });
+  return {
+    timerPending: () => rules.evaluate(() => globalThis.offscreenStressClock.timerPending()),
+    runTimer: () => rules.evaluate(() => globalThis.offscreenStressClock.runTimer()),
+    resumeWallTime: () => rules.evaluate(() => globalThis.offscreenStressClock.resumeWallTime()),
+  };
 }
 
 function observeOffscreenContext(): void {
@@ -199,6 +266,7 @@ for (const { owner, link } of cases) {
       : { world:'webgl', renderOwner:owner, worldPacket:'compact', ruleTelemetry:'1' });
     await page.goto(`./?${options}`);
     await openChooser(page);
+    const stressClock = stressOnly ? await installStressClock(page) : undefined;
     if (direct && !stressOnly) {
       await originalClick(page, 145, 274);
     } else {
@@ -229,6 +297,22 @@ for (const { owner, link } of cases) {
         particleAgeCache:'1', effectInverse:'linked', advanced:true, workerLive:true, lastDraw:{ speedIndex:activeSpeed, paused:false },
         fallbackReasons:[], workerFailures:[], workerErrors:[],
       });
+    if (stressClock) {
+      const evidence = () => page.evaluate(() => window.offscreenDirectEvidence);
+      const timer = () => expect.poll(stressClock.timerPending, { timeout:20000, message:'The native battle must schedule its next tick' }).toBe(true);
+      await timer();
+      let nativeStep = 0;
+      // Give each real rules wake enough time for two 2× fixed steps, then wait for the drawing Worker.
+      for (let tick = 0; tick < 180; tick++) {
+        await stressClock.runTimer();
+        await timer();
+        const state = await evidence();
+        if (state.lastRuleStep <= nativeStep) continue;
+        nativeStep = state.lastRuleStep;
+        await expectDirectFrame(nativeStep - 1, 25000, `The real WebGL2 Worker must draw native stress step ${nativeStep}`);
+        if (nativeStep > 5 && state.sourceFulls > 0 && state.sourcePoses > 0 && state.trailDelta) break;
+      }
+    }
     if (direct) {
       await expectDirectFrame(5, 25000, 'A live WebGL2 Worker must draw the original battle directly');
     } else {
@@ -344,6 +428,7 @@ for (const { owner, link } of cases) {
 
     await originalClick(page, 79, 47);
     await expect(page.getByRole('region', { name: '确认退出战斗' })).toBeVisible({ timeout: 15000 });
+    if (stressClock) await stressClock.resumeWallTime();
     await originalClick(page, 977, 575);
     if (direct && !stressOnly) {
       await expect(page.getByRole('region', { name:'战斗结算' })).toBeVisible({ timeout:15000 });

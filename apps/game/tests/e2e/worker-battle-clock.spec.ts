@@ -10,7 +10,7 @@ interface Observation {
   ticks: number;
   controls: Control[];
   held: boolean;
-  choice: boolean;
+  choiceCards: { id: number; revealed: boolean }[];
 }
 interface ProbeWindow extends Window {
   clockObservation: Observation;
@@ -20,9 +20,10 @@ interface ProbeWindow extends Window {
 async function enter(page: Page, delay: 'pause-close' | 'choice-shown') {
   await page.addInitScript((delay) => {
     const probe = window as unknown as ProbeWindow;
-    const state: Observation = { epoch: 0, step: 0, timeScale: 0, ticks: 0, controls: [], held: false, choice: false };
+    const state: Observation = { epoch: 0, step: 0, timeScale: 0, ticks: 0, controls: [], held: false, choiceCards: [] };
     probe.clockObservation = state;
     let choiceRoot: number | undefined;
+    let choiceListId: number | undefined;
     let released = false;
     let pending: (() => void) | undefined;
     probe.releaseWindowFeedback = () => {
@@ -38,7 +39,20 @@ async function enter(page: Page, delay: 'pause-close' | 'choice-shown') {
         add('message', ({ data }: MessageEvent<UiHostMessage>) => {
           if (data.type === 'open' && data.window === 'MiniGameSkillChoiceWindow') {
             choiceRoot = data.rootId;
-            state.choice = true;
+            choiceListId = data.tree.children.find(node => node.name === 'Main')?.children.find(node => node.name === 'TipsList')?.id;
+            state.choiceCards = [];
+          } else if (data.type === 'close' && data.window === 'MiniGameSkillChoiceWindow') {
+            choiceListId = undefined;
+            state.choiceCards = [];
+          } else if (data.type === 'ops' && choiceListId !== undefined) {
+            for (const op of data.ops) {
+              if (op.op === 'list-clear' && op.id === choiceListId) state.choiceCards = [];
+              if (op.op === 'list-add' && op.id === choiceListId) state.choiceCards.push({ id: op.item.id, revealed: false });
+              if (op.op === 'transition-play' && op.name === 'up') {
+                const card = state.choiceCards.find(card => card.id === op.id);
+                if (card) card.revealed = true;
+              }
+            }
           }
           if (data.type !== 'event') return;
           const event = data.event;
@@ -101,6 +115,27 @@ test('Worker Rules resume at two times speed while the old pause is still visibl
   const hud = page.getByRole('region', { name: '魔物抵御战战场' });
   const pause = page.getByRole('region', { name: '战斗暂停' });
   const exit = page.getByRole('region', { name: '确认退出战斗' });
+  const choice = page.getByRole('region', { name: '选择强化' });
+  const openExit = async () => {
+    while (!(await exit.isVisible())) {
+      await expect(hud.or(choice)).toBeVisible();
+      if (await choice.isVisible()) {
+        // Rules may reach a natural upgrade before the HUD receives the exit click.
+        await expect.poll(async () => {
+          const { choiceCards } = await observe(page);
+          return choiceCards.length > 0 && choiceCards.every(card => card.revealed);
+        }).toBe(true);
+        const count = (await observe(page)).choiceCards.length;
+        const width = count * 280 + (count - 1) * 40;
+        await originalClick(page, 207 + Math.floor((920 - width) / 2) + 140, 355);
+        await originalClick(page, 667, 654);
+        await expect(choice).toBeHidden();
+      } else {
+        await originalClick(page, 79, 47);
+        await expect(exit.or(choice)).toBeVisible();
+      }
+    }
+  };
   await page.getByRole('button', { name: '网页设置' }).click();
   await expect.poll(async () => (await observe(page)).controls.at(-1)).toMatchObject({ control: 'environment', timeScale: 0 });
   const suspended = (await observe(page)).step;
@@ -121,14 +156,11 @@ test('Worker Rules resume at two times speed while the old pause is still visibl
   expect((await observe(page)).ticks).toBe(0);
   await expect(pause).toBeVisible();
   await page.evaluate(() => (window as unknown as ProbeWindow).releaseWindowFeedback());
-  await expect(hud).toBeVisible();
 
-  await originalClick(page, 79, 47);
-  await expect(exit).toBeVisible();
+  await openExit();
   await originalClick(page, 356, 575);
-  await expect(hud).toBeVisible();
-  await originalClick(page, 79, 47);
-  await expect(exit).toBeVisible();
+  await expect(exit).toBeHidden();
+  await openExit();
   await originalClick(page, 977, 575);
   await expect(page.getByRole('region', { name: '战斗结算' })).toBeVisible();
   await originalClick(page, 667, 575);
