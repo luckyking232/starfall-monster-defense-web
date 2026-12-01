@@ -189,6 +189,12 @@ test('the benchmark requires the requested linear catapult route to run', () => 
   assert.equal(meter.auditBenchmarkVariants({ linearCatapult: '0' }, [{ linearCatapult: '0' }]).status, 'matched');
 });
 
+test('the benchmark rejects an installed buff dispatcher without both use receipts', () => {
+  assert.equal(meter.auditBenchmarkVariants({ buffDispatch: 'indexed' }, [{ buffDispatch: 'unused' }]).status, 'mismatched');
+  assert.equal(meter.auditBenchmarkVariants({ buffDispatch: 'indexed' }, [{ buffDispatch: 'indexed' }]).status, 'matched');
+  assert.equal(meter.auditBenchmarkVariants({ buffDispatch: 'original' }, [{ buffDispatch: 'original' }]).status, 'matched');
+});
+
 test('publication cadence uses Worker frame deltas and preserves zero-advance messages', () => {
   const publications = [-2, 0, 8, 16, 24, 32].map((at, index) => ({ at, frame: [10, 12, 12, 14, 18, 20][index], publishSteps: 2 }));
   const result = meter.summarizePublicationCadence(publications, { start: 0, end: 32 });

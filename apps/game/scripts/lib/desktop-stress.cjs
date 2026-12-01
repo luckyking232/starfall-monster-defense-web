@@ -121,7 +121,7 @@ async function clockCalibration(page) {
   return { ...calibrateMonotonic(brackets), brackets };
 }
 
-async function runDesktopWindow({ page, durationMs, output, calibration, legacyReadyAt }) {
+async function runDesktopWindow({ page, durationMs, output, calibration, legacyReadyAt, capturePresentation = true }) {
   const display = await page.evaluate(() => ({
     viewport: { width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio },
     window: { x: screenX, y: screenY, width: outerWidth, height: outerHeight },
@@ -131,7 +131,8 @@ async function runDesktopWindow({ page, durationMs, output, calibration, legacyR
   let probeIssue;
   try {
     const { startPresentationProbe } = require('./desktop-presentation.cjs');
-    probe = await startPresentationProbe({ page, output });
+    if (capturePresentation) probe = await startPresentationProbe({ page, output });
+    else probeIssue = 'Headless application diagnostic; desktop presentation was not requested';
   } catch (error) {
     probeIssue = error.message;
   }
@@ -221,6 +222,7 @@ async function runDesktopWindow({ page, durationMs, output, calibration, legacyR
       const correlated = correlatePresentations(submittedFrames, (presentation.frames ?? []).map(toNodeRecord));
       const presentIssues = [...submitIssues];
       if (presentation.unavailableReason) presentIssues.push(presentation.unavailableReason);
+      if (presentation.injectedFault) presentIssues.push('an injected DXGI recovery fault makes this a diagnostic run');
       const nativeGaps = (presentation.gaps ?? []).map(gap => ({...toNodeRecord(gap),
         end:gap.until === null ? Infinity : toNodeTime(gap.until ?? gap.at)}));
       const presentationGaps = [...nativeGaps, ...correlated.issues]
@@ -256,7 +258,8 @@ async function runDesktopWindow({ page, durationMs, output, calibration, legacyR
         runContract, graphicsOutages, application, presented, rule,
         submissionAudit: { observed: submissions.length, repeated, sequenceAttested, issues: submissionIssues },
         displayedPoses: submittedFrames.filter(frame => frame.at >= window.start && frame.at < window.end && frame.interpolationDelayMs > 0).length,
-        presentation: { kind: presentation.kind, correlated: correlated.frames.length, repeated: correlated.repeated,
+        presentation: { kind: presentation.kind, injectedFault:presentation.injectedFault === true,
+          correlated: correlated.frames.length, repeated: correlated.repeated,
           unmatched: correlated.unmatched, reversed: correlated.reversed, gapsInWindow: presentationGaps.length,
           freshnessMs: presentedFreshnessMs } };
     },

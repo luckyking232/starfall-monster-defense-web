@@ -328,7 +328,7 @@ if compactWorld then
   end
   flushVisuals=function()
     if #visualRows>0 then
-      __HostCall('battle.visualHistory',visualJson(visualRows))
+      __HostCall('battle.visualHistory',visualJson(visualRows),visualSequence)
       visualRows={}
     end
   end

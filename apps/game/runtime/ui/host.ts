@@ -10,6 +10,8 @@ import { STRESS_ARENA_LUA } from './stress-arena';
 import { adaptFeinisiCatapult, BATTLE_PROJECTILE_OPTIMIZATION, REPORT_LINEAR_CATAPULT_USE } from './battle-projectile-optimization';
 import { BATTLE_UNIT_OPTIMIZATION } from './battle-unit-optimization';
 import { BATTLE_UNIT_HP_LISTENERS } from './battle-unit-hp-listeners';
+import { BATTLE_BULLET_HURT_LISTENERS, REPORT_BULLET_HURT_USE } from './battle-bullet-hurt-listeners';
+import { adaptTimedBattleBuffs } from './battle-timed-buffs';
 import { STRESS_LOADOUT_LUA } from './stress-loadout';
 import { UI_TIMERS_LUA } from './timers';
 import { STAGES } from '../../src/content/stages';
@@ -20,6 +22,7 @@ import { RuleTelemetry } from './rule-telemetry';
 import {
   UI_PROTOCOL,
   type UiBattleControl,
+  type UiBuffDispatch,
   type UiEvent,
   type UiHostMessage,
   type UiOp,
@@ -60,8 +63,12 @@ export interface OriginalUiHostOptions {
   semanticDamage?: boolean;
   damageCommands?: boolean;
   compactWorldPackets?: boolean;
+  serializedVisuals?: boolean;
   worldPacketPool?: boolean;
   linearCatapult?: boolean;
+  buffDispatch?: UiBuffDispatch;
+  bulletHurtIndex?: boolean;
+  timedBuffsOnly?: boolean;
   monotonicNow?: () => number;
   io?: UiHostIo;
 }
@@ -861,6 +868,11 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       case 'battle.catapult.used':
         postEvent({ name: 'linear-catapult-used' });
         return 0;
+      case 'battle.buffDispatch.used':
+        if (a === 'bullet' || a === 'timed') {
+          postEvent({ name: 'buff-dispatch-used', route: a, frame: requireNumber(b, 'frame') });
+        }
+        return 0;
       case 'battle.stressLoadout':
         if (activeStress) postEvent({ name: 'stress-loadout', report: JSON.parse(String(a)) as UiStressLoadoutReport });
         return 0;
@@ -916,6 +928,12 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         ruleTelemetry?.completed(requireNumber(a, 'frame'));
         return 0;
       case 'battle.visualHistory': {
+        if (options.serializedVisuals) {
+          visualSequence = requireNumber(b, 'visual history sequence');
+          // The Lua producer already encoded these rows. Expand them once at the consumer.
+          post({ protocol: UI_PROTOCOL, session, type: 'visual-packet', battleEpoch, visualSequence, rows: String(a) });
+          return 0;
+        }
         const events = readBattleVisualEvents(String(a));
         visualSequence = events.at(-1)?.sequence ?? visualSequence;
         postEvent({ name:'visual-history', battleEpoch, events });
@@ -1461,6 +1479,9 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         if (path.endsWith('/MathUtil.lua')) await engine.doString('MathUtil=(function()\n' + script + '\nend)()');
         else if (path.endsWith('/source-derived-helpers.lua')) await engine.doString('local previous = ProtoEnum\n' + script + '\nfor k,v in pairs(previous) do ProtoEnum[k]=v end');
         else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(script));
+        else if ((options.timedBuffsOnly || options.buffDispatch === 'indexed') && path.endsWith('/MiniGameBattleBuffMgr.lua')) {
+          await engine.doString(adaptTimedBattleBuffs(script, options.buffDispatch === 'indexed'));
+        }
         else await engine.doString(script);
       }
       await engine.doString(UI_TIMERS_LUA);
@@ -1473,6 +1494,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       if (options.linearCatapult) await engine.doString(REPORT_LINEAR_CATAPULT_USE);
       await engine.doString(BATTLE_UNIT_OPTIMIZATION);
       await engine.doString(BATTLE_UNIT_HP_LISTENERS);
+      if (options.bulletHurtIndex || options.buffDispatch === 'indexed') await engine.doString(BATTLE_BULLET_HURT_LISTENERS);
+      if (options.buffDispatch === 'indexed') await engine.doString(REPORT_BULLET_HURT_USE);
       await engine.doString(STRESS_LOADOUT_LUA);
       await engine.doString(STRESS_ARENA_LUA);
       await engine.doString("__UiSetTimerContext(function() return __HostCall('window.current') end, function(owner,callback,...) local prev=__HostCall('window.enter',owner); if prev~=nil then callback(...); __HostCall('window.enter',prev) end end)");
@@ -1536,6 +1559,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         session,
         type: 'ready',
         linearCatapult: options.gameplay === true && options.linearCatapult === true,
+        buffDispatch: options.gameplay === true && options.buffDispatch === 'indexed' ? 'indexed' : 'original',
         requestId,
         entryPoint,
         windows: Object.keys(WINDOW_DEFS),

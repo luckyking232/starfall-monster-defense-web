@@ -14,6 +14,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 using Microsoft::WRL::ComPtr;
 
 static std::atomic_bool running{true};
@@ -37,6 +38,11 @@ struct Clock {
     }
     double at(LARGE_INTEGER stamp) const {
         return epoch+1000.*(stamp.QuadPart-anchor.QuadPart)/frequency.QuadPart;
+    }
+    double now() const {
+        LARGE_INTEGER stamp{};
+        QueryPerformanceCounter(&stamp);
+        return at(stamp);
     }
 };
 
@@ -107,79 +113,175 @@ static const char* requestForeground(const std::string& title,HWND& target) {
     return "refused";
 }
 
-int main(int argc,char** argv) {
-    if (argc!=5) return 1;
-    SetProcessDPIAware();
-    const std::string title=argv[1];
-    POINT guess{std::atoi(argv[2]),std::atoi(argv[3])};
-    const double stride=std::atof(argv[4]);
-    if (!(stride>=2 && stride<40)) return 1;
-    const HMONITOR monitor=MonitorFromPoint(guess,MONITOR_DEFAULTTONULL);
-    ComPtr<IDXGIFactory1> factory;
-    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");
-    ComPtr<IDXGIAdapter1> adapter;
-    ComPtr<IDXGIOutput1> output;
+struct Capture {
+    HMONITOR monitor=nullptr;
     DXGI_OUTPUT_DESC desc{};
-    for (UINT i=0;!output;i++) {
-        HRESULT ar=factory->EnumAdapters1(i,adapter.ReleaseAndGetAddressOf());
-        if (ar==DXGI_ERROR_NOT_FOUND) break;
-        check(ar,"EnumAdapters1");
-        for (UINT j=0;;j++) {
-            ComPtr<IDXGIOutput> candidate;
-            HRESULT hr=adapter->EnumOutputs(j,&candidate);
-            if (hr==DXGI_ERROR_NOT_FOUND) break;
-            check(hr,"EnumOutputs"); check(candidate->GetDesc(&desc),"GetDesc");
-            if (monitor && desc.Monitor==monitor && desc.AttachedToDesktop) {
-                check(candidate.As(&output),"IDXGIOutput1"); break;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIOutputDuplication> duplication;
+    ComPtr<ID3D11Texture2D> staging;
+    UINT width=0,height=0;
+
+    HRESULT open(HMONITOR expected) {
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr=CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(hr)) return hr;
+        for (UINT i=0;;i++) {
+            ComPtr<IDXGIAdapter1> adapter;
+            hr=factory->EnumAdapters1(i,&adapter);
+            if (FAILED(hr)) return hr;
+            for (UINT j=0;;j++) {
+                ComPtr<IDXGIOutput> candidate;
+                hr=adapter->EnumOutputs(j,&candidate);
+                if (hr==DXGI_ERROR_NOT_FOUND) break;
+                if (FAILED(hr)) return hr;
+                if (FAILED(hr=candidate->GetDesc(&desc))) return hr;
+                if (desc.Monitor!=expected || !desc.AttachedToDesktop) continue;
+                if (desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY) return DXGI_ERROR_UNSUPPORTED;
+                ComPtr<IDXGIOutput1> output;
+                if (FAILED(hr=candidate.As(&output))) return hr;
+                hr=D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
+                    &device,nullptr,&context);
+                if (FAILED(hr)) return hr;
+                hr=output->DuplicateOutput(device.Get(),&duplication);
+                if (SUCCEEDED(hr)) monitor=expected;
+                return hr;
             }
         }
     }
-    if (!output || desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY) {
-        std::fprintf(stderr,"No matching upright desktop output\n");return 2;
-    }
-    ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
-    check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
-        &device,nullptr,&context),"D3D11CreateDevice");
-    ComPtr<IDXGIOutputDuplication> duplication;
-    check(output->DuplicateOutput(device.Get(),&duplication),"DuplicateOutput");
+};
+
+static const char* lossReason(HRESULT hr) {
+    if (hr==DXGI_ERROR_ACCESS_LOST || hr==DXGI_ERROR_SESSION_DISCONNECTED) return "dxgi-access-lost";
+    if (hr==DXGI_ERROR_DEVICE_REMOVED || hr==DXGI_ERROR_DEVICE_RESET || hr==DXGI_ERROR_DEVICE_HUNG) return "dxgi-device-lost";
+    return nullptr;
+}
+
+static bool targetVisible(HWND window,DWORD pid,const std::string& title) {
+    DWORD currentPid=0;
+    return window && GetForegroundWindow()==window && !IsIconic(window) && matches(window,title) &&
+        GetWindowThreadProcessId(window,&currentPid)!=0 && currentPid==pid;
+}
+
+int main(int argc,char** argv) {
+    if (argc!=5 && argc!=6) return 1;
+    const auto user32=GetModuleHandleW(L"user32.dll");
+    using SetDpiContext=BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    const auto setContext=reinterpret_cast<SetDpiContext>(GetProcAddress(user32,"SetProcessDpiAwarenessContext"));
+    if (!setContext || !setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
+    using GetWindowDpi=UINT(WINAPI*)(HWND);
+    const auto windowDpi=reinterpret_cast<GetWindowDpi>(GetProcAddress(user32,"GetDpiForWindow"));
+    const std::string title=argv[1];
+    POINT guess{std::atoi(argv[2]),std::atoi(argv[3])};
+    const double originalStride=std::atof(argv[4]);
+    const int injectAfter=argc==6?std::atoi(argv[5]):0;
+    if (!(originalStride>=2 && originalStride<40) || (argc==6 && (injectAfter<1 || injectAfter>65535))) return 1;
     std::thread([]{std::string s;std::getline(std::cin,s);running=false;}).detach();
     const Clock clock;
-    int lastId=0; bool wasVisible=false;
+    int lastId=0, distinctFrames=0;
+    bool wasVisible=false, markerLost=false, injected=false, recovering=false;
+    double recoveryAt=0, lastVerifiedAt=0;
     HWND target=nullptr;
     const char* focus=requestForeground(title,target);
-    LARGE_INTEGER focusAt{};QueryPerformanceCounter(&focusAt);
-    std::printf("focus %.4f %s\n",clock.at(focusAt),focus);
-    RECT lastWindow{};
+    DWORD pid=0;
+    if (target) GetWindowThreadProcessId(target,&pid);
+    std::printf("focus %.4f %s\n",clock.now(),focus);
+    RECT calibratedWindow{}, lastWindow{};
+    if (target) GetWindowRect(target,&calibratedWindow);
     UINT lastDpi=0;
-    using GetWindowDpi=UINT (WINAPI*)(HWND);
-    const auto windowDpi=reinterpret_cast<GetWindowDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow"));
     int diagnosticCount=0,lastDiagnostic=-1;
     double lastDiagnosticAt=0;
-    POINT exact=guess;
+    POINT exact=guess, calibratedPoint=guess;
+    double stride=originalStride, calibratedStride=originalStride;
+    Capture capture;
+    const auto restart=[&](const char* reason) {
+        if (!recovering) {
+            recoveryAt=lastVerifiedAt?lastVerifiedAt:clock.now();
+            std::printf("capture-lost %.4f %s\n",recoveryAt,reason);
+            std::fflush(stdout);
+        }
+        recovering=true;
+        wasVisible=false;
+        capture=Capture{};
+    };
+    const auto loseMarker=[&](double at) {
+        if (!markerLost && lastId) {
+            std::printf("lost %.4f\n",at);
+            std::fflush(stdout);
+            markerLost=true;
+        }
+        wasVisible=false;
+    };
     std::puts("ready");std::fflush(stdout);
-    ComPtr<ID3D11Texture2D> staging;
-    UINT previousWidth=0,previousHeight=0;
     while (running) {
+        if (!target && std::strcmp(focus,"not-found")==0) {
+            HWND front=GetForegroundWindow();
+            if (matches(front,title)) {
+                WindowSearch search{title};
+                EnumWindows(findWindow,reinterpret_cast<LPARAM>(&search));
+                if (!search.ambiguous && search.match==front) { target=front; GetWindowThreadProcessId(target,&pid); }
+            }
+        }
+        RECT window{};
+        if (!targetVisible(target,pid,title) || !GetWindowRect(target,&window)) {
+            loseMarker(clock.now());
+            capture=Capture{};
+            Sleep(80);
+            continue;
+        }
+        const UINT dpi=windowDpi?windowDpi(target):0;
+        const bool moved=lastWindow.right>lastWindow.left && !EqualRect(&window,&lastWindow);
+        const bool dpiChanged=lastDpi && dpi && lastDpi!=dpi;
+        lastWindow=window;
+        if (dpi) lastDpi=dpi;
+        if (calibratedWindow.right<=calibratedWindow.left) calibratedWindow=window;
+        if (!wasVisible || moved || dpiChanged) {
+            const double sx=double(window.right-window.left)/(calibratedWindow.right-calibratedWindow.left);
+            const double sy=double(window.bottom-window.top)/(calibratedWindow.bottom-calibratedWindow.top);
+            guess={window.left+LONG(std::lround((calibratedPoint.x-calibratedWindow.left)*sx)),
+                window.top+LONG(std::lround((calibratedPoint.y-calibratedWindow.top)*sy))};
+            stride=calibratedStride*std::min(sx,sy);
+        }
+        const auto monitor=MonitorFromPoint(guess,MONITOR_DEFAULTTONULL);
+        if (capture.duplication && (moved || dpiChanged || capture.monitor!=monitor)) restart("target-layout-change");
+        if (!monitor || !PtInRect(&window,guess) || !(stride>=2 && stride<40)) {
+            loseMarker(clock.now());
+            Sleep(80);
+            continue;
+        }
+        if (!capture.duplication) {
+            Capture next;
+            const HRESULT opened=next.open(monitor);
+            if (FAILED(opened)) {
+                const auto reason=lossReason(opened);
+                if (reason) restart(reason);
+                else if (!recovering && opened!=E_ACCESSDENIED && opened!=DXGI_ERROR_UNSUPPORTED &&
+                         opened!=DXGI_ERROR_NOT_CURRENTLY_AVAILABLE && opened!=DXGI_ERROR_NOT_FOUND) check(opened,"DuplicateOutput");
+                else if (!recovering) restart("dxgi-access-lost");
+                Sleep(80);
+                continue;
+            }
+            capture=std::move(next);
+        }
         DXGI_OUTDUPL_FRAME_INFO frame{}; ComPtr<IDXGIResource> resource;
-        HRESULT hr=duplication->AcquireNextFrame(100,&frame,&resource);
+        HRESULT hr;
+        if (!injected && injectAfter && distinctFrames>=injectAfter) {
+            injected=true;
+            std::printf("capture-fault-injected %.4f\n",clock.now());
+            hr=DXGI_ERROR_ACCESS_LOST;
+        } else hr=capture.duplication->AcquireNextFrame(100,&frame,&resource);
         if (hr==DXGI_ERROR_WAIT_TIMEOUT) continue;
+        if (const auto reason=lossReason(hr)) { restart(reason); continue; }
         check(hr,"AcquireNextFrame");
         int id=0;
-        if (frame.LastPresentTime.QuadPart) {
-            HWND front=GetForegroundWindow();
-            const bool targetForeground=(!target || front==target) && matches(front,title);
-            if (targetForeground && !target) target=front;
-            const bool minimized=target && IsIconic(target);
-            RECT window{};
-            const bool hasRect=target && GetWindowRect(target,&window);
-            const bool moved=hasRect && lastWindow.right>lastWindow.left && !EqualRect(&window,&lastWindow);
-            if (hasRect) lastWindow=window;
-            const UINT dpi=target && windowDpi ? windowDpi(target) : 0;
-            const bool dpiChanged=lastDpi && dpi && lastDpi!=dpi;
-            if (dpi) lastDpi=dpi;
-            const bool wideScan=!wasVisible;
-            ProbeResult result=minimized?ProbeResult::Minimized:ProbeResult::NotForeground;
-            if (targetForeground && !minimized) {
+        const bool wideScan=!wasVisible;
+        const bool targetForeground=targetVisible(target,pid,title);
+        const bool minimized=IsIconic(target);
+        ProbeResult result=minimized?ProbeResult::Minimized:ProbeResult::NotForeground;
+        HRESULT sampled=S_OK;
+        if (frame.LastPresentTime.QuadPart && targetForeground) {
+            RECT current{};
+            if (GetWindowRect(target,&current) && EqualRect(&window,&current)) {
                 result=ProbeResult::Outside;
                 // Calibrate for window decorations and DPI once. After locking, copy a single scanline.
                 const int radiusX=wasVisible?0:128, radiusY=wasVisible?0:128;
@@ -187,35 +289,61 @@ int main(int argc,char** argv) {
                 RECT requested{center.x-radiusX,center.y-radiusY,
                     center.x+radiusX+int(std::ceil(7*stride))+2,center.y+radiusY+1};
                 RECT bounded{},region{};
-                if (IntersectRect(&bounded,&requested,&desc.DesktopCoordinates) && IntersectRect(&region,&bounded,&window)) {
+                if (IntersectRect(&bounded,&requested,&capture.desc.DesktopCoordinates) && IntersectRect(&region,&bounded,&window)) {
                     result=ProbeResult::NoLead;
                     UINT width=region.right-region.left,height=region.bottom-region.top;
-                    if (width!=previousWidth || height!=previousHeight) {
+                    if (width!=capture.width || height!=capture.height) {
                         D3D11_TEXTURE2D_DESC spec{};spec.Width=width;spec.Height=height;spec.MipLevels=1;spec.ArraySize=1;
                         spec.Format=DXGI_FORMAT_B8G8R8A8_UNORM;spec.SampleDesc.Count=1;
                         spec.Usage=D3D11_USAGE_STAGING;spec.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-                        check(device->CreateTexture2D(&spec,nullptr,staging.ReleaseAndGetAddressOf()),"CreateTexture2D");
-                        previousWidth=width;previousHeight=height;
+                        sampled=capture.device->CreateTexture2D(&spec,nullptr,capture.staging.ReleaseAndGetAddressOf());
+                        if (SUCCEEDED(sampled)) { capture.width=width; capture.height=height; }
                     }
-                    ComPtr<ID3D11Texture2D> surface;check(resource.As(&surface),"Desktop texture");
-                    UINT left=region.left-desc.DesktopCoordinates.left,top=region.top-desc.DesktopCoordinates.top;
-                    D3D11_BOX box{left,top,0,left+width,top+height,1};
-                    context->CopySubresourceRegion(staging.Get(),0,0,0,0,surface.Get(),0,&box);
-                    D3D11_MAPPED_SUBRESOURCE map{};check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map),"Map tag");
-                    for (UINT y=0;y<height && !id;y++) {
-                        const BYTE* row=static_cast<const BYTE*>(map.pData)+y*map.RowPitch;
-                        for (int x=0;x+int(std::ceil(7*stride))<int(width);x++) {
-                            id=decode(row,x,stride,result);
-                            if (id) {exact={region.left+x,region.top+LONG(y)};break;}
+                    ComPtr<ID3D11Texture2D> surface;
+                    if (SUCCEEDED(sampled)) sampled=resource.As(&surface);
+                    if (SUCCEEDED(sampled) && targetVisible(target,pid,title)) {
+                        const UINT left=region.left-capture.desc.DesktopCoordinates.left,top=region.top-capture.desc.DesktopCoordinates.top;
+                        const D3D11_BOX box{left,top,0,left+width,top+height,1};
+                        capture.context->CopySubresourceRegion(capture.staging.Get(),0,0,0,0,surface.Get(),0,&box);
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        sampled=capture.context->Map(capture.staging.Get(),0,D3D11_MAP_READ,0,&map);
+                        if (SUCCEEDED(sampled)) {
+                            if (targetVisible(target,pid,title) && GetWindowRect(target,&current) && EqualRect(&window,&current)) {
+                                for (UINT y=0;y<height && !id;y++) {
+                                    const BYTE* row=static_cast<const BYTE*>(map.pData)+y*map.RowPitch;
+                                    for (int x=0;x+int(std::ceil(7*stride))<int(width);x++) {
+                                        id=decode(row,x,stride,result);
+                                        if (id) {exact={region.left+x,region.top+LONG(y)};break;}
+                                    }
+                                }
+                            }
+                            capture.context->Unmap(capture.staging.Get(),0);
                         }
                     }
-                    context->Unmap(staging.Get(),0);
                 }
             }
+        }
+        hr=capture.duplication->ReleaseFrame();
+        if (const auto reason=lossReason(hr)) { restart(reason); continue; }
+        check(hr,"ReleaseFrame");
+        if (const auto reason=lossReason(sampled)) { restart(reason); continue; }
+        check(sampled,"Read battlefield marker");
+        if (frame.LastPresentTime.QuadPart) {
             const double at=clock.at(frame.LastPresentTime);
+            if (id<lastId || at<lastVerifiedAt) id=0;
+            if (id) {
+                if (recovering) std::printf("capture-restored %.4f %d\n",std::max(at,recoveryAt),id);
+                recovering=false;
+                markerLost=false;
+                lastVerifiedAt=at;
+                calibratedWindow=window;
+                calibratedPoint=exact;
+                calibratedStride=stride;
+                guess=exact;
+            }
             if (id && (lastId!=id || frame.AccumulatedFrames>1 || !wasVisible))
                 std::printf("frame %.4f %d %u\n",at,id,frame.AccumulatedFrames);
-            if (!id && wasVisible) std::printf("lost %.4f\n",at);
+            if (!id && wasVisible && !recovering) loseMarker(at);
             const int diagnostic=int(result)*32+int(targetForeground)*16+int(minimized)*8+int(moved)*4+int(dpiChanged)*2+int(wideScan);
             if (diagnosticCount<512 && (diagnostic!=lastDiagnostic || (!id && at-lastDiagnosticAt>=2000))) {
                 std::printf("probe %.4f %s %d %d %d %d %d %u\n",at,resultName(result),int(targetForeground),int(minimized),
@@ -223,10 +351,9 @@ int main(int argc,char** argv) {
                 lastDiagnostic=diagnostic;lastDiagnosticAt=at;diagnosticCount++;
             }
             wasVisible=id!=0;
-            if (id) lastId=id;
+            if (id && id!=lastId) { lastId=id; distinctFrames++; }
             std::fflush(stdout);
         }
-        check(duplication->ReleaseFrame(),"ReleaseFrame");
     }
     std::puts("done");
 }

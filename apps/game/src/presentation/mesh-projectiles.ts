@@ -2,7 +2,7 @@ import { GlMeshRenderer, loadBattleImage, type BattleImage, type GlMeshTexture }
 import { GlContextLost, GlContextRecovery } from './gl-context';
 import type { NativeModel } from './native-world';
 import type { Point3 } from './orthographic';
-import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample } from './particle-sampling';
+import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample, type ParticleSpawnCache } from './particle-sampling';
 import { assetUrl } from '../platform/assets';
 import type { EffectHistoryFrame } from './offscreen-battle-channel';
 
@@ -55,7 +55,7 @@ interface Catalog {
 
 interface Layer { order: number; depth: number; additive: boolean; command: Draw }
 interface MatrixPose { pose: ArrayLike<number>; inverse: ArrayLike<number> }
-interface LayerPose extends MatrixPose { billboardLengths: Vec3 | undefined }
+interface LayerPose extends MatrixPose { billboardLengths: Vec3 | undefined; spawns?: ParticleSpawnCache }
 interface CachedWorldPose {
   source: readonly SourceLayer[];
   position: Point3;
@@ -406,11 +406,12 @@ export class MeshProjectiles {
     if (cached && cached.source === source && Object.is(cached.angle, angle) &&
         samePoint(cached.position, position) && samePoint(cached.scale, scale)) return cached.layers;
     const base = transform([position.x, position.y, position.z], [scale.x, scale.y, scale.z], [0,0,angle]);
-    const layers = source.map(layer => {
+    const layers = source.map((layer, index) => {
       const pose = multiply(base.pose, layer.transform), inverse = multiply(layer.inverse, base.inverse);
       const billboardLengths = layer.particle && layer.alignment === 0 && layer.mode !== 4 && layer.mode !== 5
         ? [0,4,8].map(i => Math.hypot(pose[i]!, pose[i+1]!, pose[i+2]!) || 1) as Vec3 : undefined;
-      return { pose, inverse, billboardLengths };
+      const previous = cached?.source === source ? cached.layers[index]?.spawns : undefined;
+      return { pose, inverse, billboardLengths, ...(instance !== undefined && layer.particle && { spawns: previous ?? new Map() }) };
     });
     if (instance !== undefined) this.worldPoses.set(instance, { source, position: { ...position }, scale: { ...scale }, angle, layers });
     return layers;
@@ -452,7 +453,7 @@ export class MeshProjectiles {
           command(layer.mesh, layer.material, world, layer.color);
           continue;
         }
-        const samples = particleSamples(emitter, layer.color, age, model.instance ?? 0, index);
+        const samples = particleSamples(emitter, layer.color, age, model.instance ?? 0, index, world.spawns);
         for (const sample of samples) {
           if (!sample.size.every(value => value > 0) || !sample.color[3]) continue;
           const old = emitter.world ? positionBehind(history, sample.emittedAt) : model.position;

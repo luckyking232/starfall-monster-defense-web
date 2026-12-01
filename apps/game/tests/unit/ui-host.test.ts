@@ -24,6 +24,7 @@ import type {
 } from '../../runtime/ui/protocol';
 import { UI_PROTOCOL, type UiHostMessage } from '../../runtime/ui/protocol';
 import { decodeBattlePacket } from '../../runtime/ui/battle-packet';
+import { readBattleVisualEvents } from '../../runtime/ui/battle-visual-history';
 import stageOracle from '../support/stage-outcomes.json';
 
 // 显式测试时间（仅测试用，不代表产品排期）：活动开始于 2023-11-14T22:13:20Z，
@@ -521,12 +522,35 @@ test('compact stress snapshots match the live legacy Worker while reliable windo
   compare(compact.snapshots, legacy.snapshots, 'world snapshots');
 }, 120000);
 
-test('a born-and-destroyed effect survives the compact snapshot boundary as ordered history', async () => {
+test('indexed buff dispatcher reports both live battle paths only after execution', async () => {
+  const collector = new Collector();
+  const host = await makeHost(collector, { gameplay: true, buffDispatch: 'indexed', damageCommands: true });
+  try {
+    const uses = () => collector.events().flatMap(event => event.name === 'buff-dispatch-used' ? [event] : []);
+    expect(collector.byType('ready')[0]?.buffDispatch).toBe('indexed');
+    expect(uses()).toEqual([]);
+    await host.present(855, host.session, { kind: 'start-stress' });
+    await finishIntro(collector, host);
+    for (let i=0; i<10; i++) {
+      await host.present(856+i, host.session, { kind: 'tick', ms: 500 });
+      if (uses().length === 2 && i >= 3) break;
+    }
+    expect(uses().map(event => event.route).sort()).toEqual(['bullet','timed']);
+    expect(uses().every(event => event.frame > 0)).toBe(true);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test.each([false,true])('a born-and-destroyed effect survives the compact snapshot boundary (serialized=%s)', async serializedVisuals => {
   const collector = new Collector();
   const io = nodeIo(), create = io.createLuaEngine;
   let lua!: LuaEngineLike;
   io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
-  const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, io });
+  const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, serializedVisuals, io });
+  const readHistory = () => serializedVisuals ? collector.byType('visual-packet').flatMap(packet => {
+    const events = readBattleVisualEvents(packet.rows);
+    expect(events.at(-1)?.sequence).toBe(packet.visualSequence);
+    return events;
+  }) : collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
   try {
     await host.present(860, host.session, { kind: 'start-stress' });
     await finishIntro(collector, host);
@@ -558,7 +582,7 @@ test('a born-and-destroyed effect survives the compact snapshot boundary as orde
       return effect.instance
     `);
     await host.present(861, host.session, { kind: 'tick', ms: 50 });
-    const history = collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
+    const history = readHistory();
     const transient = history.filter(event => 'instance' in event && event.instance === instance);
     expect(transient).toMatchObject([
       { kind: 'effect-begin', frame: 0, model: { position: { x: 1, y: 2, z: 3 } } },
@@ -574,7 +598,7 @@ test('a born-and-destroyed effect survives the compact snapshot boundary as orde
     await host.present(862, host.session, { kind: 'tick', ms: 500 });
     expect(await lua.doString('return DVisualCallbackCount')).toBe(1);
     const callbackEffect = await lua.doString('return DVisualCallbackInstance');
-    const orderedEffects = collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
+    const orderedEffects = readHistory();
     const expiration = orderedEffects.find(event => event.kind === 'effect-end' && event.instance === expiring)!;
     const followup = orderedEffects.find(event => event.kind === 'effect-begin' && event.instance === callbackEffect)!;
     expect([expiration.frame, followup.frame]).toEqual([33, 33]);

@@ -62,11 +62,13 @@ export interface UiStressLoadoutReport {
 }
 
 export type UiBattleControl = 'click' | 'shown' | 'transition' | 'presentation-ready' | 'environment' | 'debug-level' | 'start-stress' | 'finish-stress';
+export type UiBuffDispatch = 'original' | 'indexed';
 
 export type UiEvent =
   | { name: 'start-battle'; stageId: number; stress?: true; battleEpoch?: number }
   | { name: 'stress-loadout'; report: UiStressLoadoutReport }
   | { name: 'linear-catapult-used' }
+  | { name: 'buff-dispatch-used'; route: 'bullet' | 'timed'; frame: number }
   | { name: 'battle-close'; battleEpoch?: number }
   | ({ name: 'world'; state: import('../../src/engine/protocol').RuleState; battleEpoch?: number; stateAt?: number; eventSequence?: number } & UiWorldPublication)
   | { name: 'visual-history'; battleEpoch: number; events: import('./battle-visual-history').BattleVisualEvent[] }
@@ -102,6 +104,7 @@ export interface UiReadyMessage extends Envelope {
   type: 'ready';
   clockWake?: 'message' | 'timer';
   linearCatapult?: boolean;
+  buffDispatch?: UiBuffDispatch;
   requestId: number;
   entryPoint: string;
   windows: string[];
@@ -129,6 +132,13 @@ export interface UiCloseMessage extends Envelope {
 export interface UiEventMessage extends Envelope {
   type: 'event';
   event: UiEvent;
+}
+
+export interface UiVisualPacketMessage extends Envelope {
+  type: 'visual-packet';
+  battleEpoch: number;
+  visualSequence: number;
+  rows: string;
 }
 
 export interface UiWorldPublication {
@@ -182,6 +192,7 @@ export type UiHostMessage =
   | UiOpsMessage
   | UiCloseMessage
   | UiEventMessage
+  | UiVisualPacketMessage
   | UiWorldPacketMessage
   | UiSettledMessage
   | UiErrorMessage
@@ -206,6 +217,7 @@ export interface UiInitRequest {
   semanticDamage?: boolean;
   damageCommands?: boolean;
   linearCatapult?: boolean;
+  buffDispatch?: UiBuffDispatch;
   compactWorldPackets?: boolean;
   worldPacketPool?: boolean;
 }

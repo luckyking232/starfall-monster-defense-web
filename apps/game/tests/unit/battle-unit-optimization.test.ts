@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
 import { BATTLE_UNIT_HP_LISTENERS } from '../../runtime/ui/battle-unit-hp-listeners';
+import { BATTLE_BULLET_HURT_LISTENERS } from '../../runtime/ui/battle-bullet-hurt-listeners';
+import { adaptTimedBattleBuffs } from '../../runtime/ui/battle-timed-buffs';
 import { BATTLE_UNIT_OPTIMIZATION } from '../../runtime/ui/battle-unit-optimization';
 import type { LuaEngineLike } from '../../runtime/ui/host';
 
@@ -151,6 +153,96 @@ beforeEach(async () => {
 });
 
 afterEach(() => lua.global.close());
+
+test('bullet hurt index keeps native order and fresh snapshots across nested allocation, removal and retargeting', async () => {
+  await lua.doString(`
+    local manager = MiniGameBattleBuffMgr
+    local hurt = MINI_GAME_BUFF_DEDUCE_TYPE.BULLET_HURT
+    local function list(owner)
+      local found=manager.GetListenerDeduceList(hurt,nil,owner)
+      return found and table.concat(found,',') or 'nil'
+    end
+    function BulletHurtFixture()
+      manager.Init()
+      DeduceSearches=0
+      assert(list(10)=='nil')
+      local seen={}
+      local nested=false
+      local function add(uid,owner,callback)
+        local buff={uid=uid,toBulletUid=owner,toUnitUid=33,deduceType=hurt,
+          Deduce=callback or function() seen[#seen+1]=uid end}
+        manager.AddToBuffList(buff)
+        manager.RegisterDeduceListener(buff)
+        return buff
+      end
+      local second=add(1,20)
+      add(2,10,function()
+        seen[#seen+1]=2
+        if nested then return end
+        nested=true
+        manager.UnRegisterDeduceListener(3,hurt)
+        manager.RemoveFromBuffList(3)
+        second.toBulletUid=10
+        manager.RefreshRegisterDeduceListener(second)
+        assert(list(10)=='1,2,3', 'An older registration moves before current registrations')
+        add(4,10)
+        manager.TriggerBulletListener({uid=10},hurt,{hurtUnitUid=800})
+      end)
+      local duplicate=add(3,10)
+      manager.RegisterDeduceListener(duplicate)
+      add(5,nil)
+      assert(list(10)=='2,3,3' and list(20)=='1' and list(999)=='')
+      local snapshot=manager.GetListenerDeduceList(hurt,nil,10)
+      snapshot[1]=999
+      assert(list(10)=='2,3,3', 'Each dispatch receives its own native snapshot')
+      -- No bullet is registered in this test scene, just as after a native Destroy.
+      -- Its own still-registered callbacks retain the same native behavior.
+      manager.TriggerBulletListener({uid=10},hurt,{hurtUnitUid=900})
+      assert(table.concat(seen,',')=='2,1,2,4', 'Live removal skips the stale UID; nested dispatch sees current order')
+      assert(list(10)=='1,2,3,4' and list(20)=='')
+      local nonBullet=manager.GetListenerDeduceList(hurt,33,20)
+      assert(table.concat(nonBullet,',')=='1,2,3,5,4','Original argument precedence finds unit listeners')
+      return table.concat(seen,',') .. ':' .. DeduceSearches
+    end
+  `);
+  const original = String(await lua.doString('return BulletHurtFixture()'));
+  await lua.doString(BATTLE_BULLET_HURT_LISTENERS);
+  const indexed = String(await lua.doString('return BulletHurtFixture()'));
+  expect(indexed.split(':')[0]).toEqual(original.split(':')[0]);
+  expect(indexed.split(':')[1]).toBe('1');
+  expect(Number(original.split(':')[1])).toBeGreaterThan(1);
+});
+
+test('timed buff snapshot skips empty updates and preserves original callbacks across mutation', async () => {
+  const runner = `
+    local manager=MiniGameBattleBuffMgr
+    manager.Init()
+    local seen={}
+    local emptyUpdates=0
+    local function periodic(uid,callback)
+      manager.AddToBuffList({uid=uid,deduceType=4,deducePerFrames=0,Update=callback or
+        function(_,frame) seen[#seen+1]=uid..':'..frame end})
+    end
+    periodic(1,function(_,frame)
+      seen[#seen+1]='1:'..frame
+      if frame==1 then
+        manager.RemoveFromBuffList(3)
+        periodic(4)
+      end
+    end)
+    manager.AddToBuffList({uid=2,deduceType=112,Update=function()
+      emptyUpdates=emptyUpdates+1
+    end})
+    periodic(3)
+    manager.UpdateAllBuff(1)
+    manager.UpdateAllBuff(2)
+    return table.concat(seen,',')..'/'..emptyUpdates
+  `;
+  expect(await lua.doString(runner)).toBe('1:1,1:2,4:2/2');
+  const source = readFileSync(join(runtime, 'combat-prefix/inputs/MiniGameBattleBuffMgr.lua'), 'utf8');
+  await lua.doString(adaptTimedBattleBuffs(source));
+  expect(await lua.doString(runner)).toBe('1:1,1:2,4:2/0');
+});
 
 test('reselects the lowest X then highest Y while copying only the selected unit', async () => {
   const work = await lua.doString(`

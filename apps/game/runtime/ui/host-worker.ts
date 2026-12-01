@@ -114,7 +114,9 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         semanticDamage: message.semanticDamage === true,
         damageCommands: message.damageCommands === true,
         linearCatapult: message.linearCatapult === true,
+        buffDispatch: message.buffDispatch === 'indexed' ? 'indexed' : 'original',
         compactWorldPackets: message.compactWorldPackets === true,
+        serializedVisuals: message.compactWorldPackets === true,
         worldPacketPool: message.worldPacketPool === true,
       });
       await host.init(requestId);

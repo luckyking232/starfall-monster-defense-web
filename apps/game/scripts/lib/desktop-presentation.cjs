@@ -14,13 +14,28 @@ const foregroundFailures = {
   ambiguous: 'The tagged benchmark window was not unique', minimized: 'The tagged benchmark window was minimized',
 };
 const foregroundStatuses = new Set(['already-foreground', 'activated', ...Object.keys(foregroundFailures)]);
+const recoverableCaptureReasons = new Set(['dxgi-access-lost', 'dxgi-device-lost', 'target-layout-change']);
 
 function readPresentations(lines) {
   const frames = [], gaps = [], calibration = [];
-  let previous = 0, outage = null;
+  let previous = 0, outage = null, captureOutage = null, injectedFault = false;
   let foregroundRequest = null;
   for (const line of lines) {
     const [kind, time, id, accumulated] = line.split(' ');
+    const at = Number(time);
+    if (kind === 'capture-fault-injected' && Number.isFinite(at)) injectedFault = true;
+    if (kind === 'capture-lost' && !captureOutage && Number.isFinite(at) && recoverableCaptureReasons.has(id)) {
+      captureOutage = { at, until:null, reason:id };
+      gaps.push(captureOutage);
+    }
+    if (kind === 'capture-restored' && captureOutage && Number.isFinite(at) && at >= captureOutage.at) {
+      const recoveredId = Number(id);
+      if (Number.isSafeInteger(recoveredId) && recoveredId > 0 && recoveredId >= previous && recoveredId < 0x100000) {
+        captureOutage.until = at;
+        captureOutage = null;
+        if (outage) { outage.until = at; outage = null; }
+      }
+    }
     if (kind === 'focus' && foregroundStatuses.has(id) && Number.isFinite(Number(time))) {
       foregroundRequest ??= { at: Number(time), status: id };
     }
@@ -37,7 +52,8 @@ function readPresentations(lines) {
       outage = {at:Number(time),until:null,reason:'marker-unavailable'};
       gaps.push(outage);
     }
-    if (kind !== 'frame') continue;
+    if (kind !== 'frame' || captureOutage) continue;
+    if (!Number.isFinite(at) || !Number.isSafeInteger(Number(id)) || Number(id) < previous || Number(id) >= 0x100000 || Number(id) <= 0) continue;
     if (outage) {outage.until=Number(time);outage=null;}
     if (Number(accumulated) > 1 && Number(id) !== previous) gaps.push({ at:Number(time), reason:'desktop-coalesced' });
     if (Number(id) === previous) continue;
@@ -45,8 +61,9 @@ function readPresentations(lines) {
     frames.push({at:Number(time), submitId:previous});
   }
   return {
-    kind:'dxgi-battlefield-marker', frames, gaps, calibration, foregroundRequest,
+    kind:'dxgi-battlefield-marker', frames, gaps, calibration, foregroundRequest, injectedFault,
     unavailableReason: foregroundFailures[foregroundRequest?.status] ?? (!lines.includes('done') ? 'Desktop sampler did not complete' :
+      captureOutage ? `Desktop capture did not recover before stop (${captureOutage.reason})` :
       !frames.length ? 'No calibrated battlefield marker was visible on the foreground output' : null),
   };
 }
@@ -200,17 +217,27 @@ async function samplerBinary() {
   return binary;
 }
 
-async function startPresentationProbe({page}) {
+async function startPresentationProbe({page, output}) {
   let child;
   try {
     if (process.platform !== 'win32') throw new Error('Windows Desktop Duplication is unavailable');
     const binary = await samplerBinary();
     const token = 'StarfallBench-'+randomUUID();
     const region = await page.evaluate(installTag,token);
-    child = spawn(binary,[token,String(region.x),String(region.y),String(region.step)],{windowsHide:true});
+    const faultAfter = Number(process.env.STARFALL_TEST_DXGI_ACCESS_LOST_AFTER ?? 0);
+    if (!Number.isSafeInteger(faultAfter) || faultAfter < 0 || faultAfter > 65535) throw new Error('Invalid DXGI test fault marker count');
+    child = spawn(binary,[token,String(region.x),String(region.y),String(region.step),...(faultAfter ? [String(faultAfter)] : [])],{windowsHide:true});
     const rows = [], errors = [];
     child.stderr.on('data', chunk => errors.push(String(chunk)));
-    readline.createInterface({input:child.stdout}).on('line', line => rows.push(line));
+    const setup = {};
+    readline.createInterface({input:child.stdout}).on('line', line => {
+      rows.push(line);
+      if (!output) return;
+      if (line.startsWith('focus ')) setup.foreground = line;
+      else if (!setup.firstMarker && line.startsWith('frame ')) setup.firstMarker = line;
+      else return;
+      fs.writeFileSync(output('-present-setup.json'), JSON.stringify(setup));
+    });
     child.stdin.on('error', () => {});
     const exited = new Promise(resolve => {
       child.once('error', error => { errors.push(error.message); resolve(); });

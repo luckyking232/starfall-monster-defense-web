@@ -2,6 +2,23 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readPresentations } = require('../scripts/lib/desktop-presentation.cjs');
 
+test('recovered Desktop Duplication loss leaves a local outage and never re-counts the last marker', () => {
+  const result = readPresentations(['focus 995 already-foreground','ready','frame 1000 9 1',
+    'capture-fault-injected 1009','capture-lost 1000 dxgi-access-lost','capture-lost 1020 dxgi-access-lost',
+    'capture-restored 1040 9','frame 1040 9 1','frame 1056 10 1','done']);
+  assert.deepEqual(result.frames,[{at:1000,submitId:9},{at:1056,submitId:10}]);
+  assert.deepEqual(result.gaps,[{at:1000,until:1040,reason:'dxgi-access-lost'}]);
+  assert.equal(result.unavailableReason,null);
+  assert.equal(result.injectedFault,true);
+});
+
+test('a loss that cannot recover leaves an open outage and permanent capture status', () => {
+  const result = readPresentations(['ready','frame 1000 9 1','capture-lost 1000 dxgi-access-lost','done']);
+  assert.deepEqual(result.frames,[{at:1000,submitId:9}]);
+  assert.deepEqual(result.gaps,[{at:1000,until:null,reason:'dxgi-access-lost'}]);
+  assert.match(result.unavailableReason,/did not recover.*dxgi-access-lost/);
+});
+
 test('only new attributable battle IDs count when the desktop keeps presenting the HUD', () => {
   const result = readPresentations(['ready', 'frame 1001.125 4 1', 'frame 1017.8 4 1', 'frame 1034 5 1', 'done']);
   assert.deepEqual(result.frames, [{ at: 1001.125, submitId: 4 }, { at: 1034, submitId: 5 }]);

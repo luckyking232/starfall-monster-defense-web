@@ -117,6 +117,43 @@ describe('OriginalUiClient', () => {
     }
   });
 
+  test('decodes ordered visual rows only for the current battle and checks the last sequence', async () => {
+    const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
+    await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});
+    const worker = FakeWorker.instances[0]!;
+    worker.emit({protocol:UI_PROTOCOL, session:SESSION, type:'event',
+      event:{name:'start-battle',battleEpoch:4,stageId:78000021,stress:true}});
+    const received: UiHostMessage[] = [];
+    client.onMessage(message => received.push(message));
+    const packet = {protocol:UI_PROTOCOL, session:SESSION, type:'visual-packet', battleEpoch:4, visualSequence:2,
+      rows:'[["unit-death",21,1,80,false],["trail-frame",21,2,[]]]'} as const;
+    worker.emit({...packet,battleEpoch:3,rows:'expired'});
+    expect(received).toHaveLength(0);
+    worker.emit(packet);
+    expect(received).toMatchObject([{type:'event',event:{name:'visual-history',events:[
+      {kind:'unit-death',sequence:1,uid:80},{kind:'trail-frame',sequence:2,models:[]},
+    ]}}]);
+    expect(()=>worker.emit({...packet,visualSequence:3})).toThrow('Incomplete battle visual history');
+    await client.dispose();
+  });
+
+  test.each(['', '?buffDispatch=original', '?buffDispatch=indexed', '?buffDispatch=unknown'])(
+    'selects the indexed buff dispatcher only on exact opt-in (%s)', async search => {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true, value: Object.assign(new EventTarget(), { location: { search } }),
+      });
+      try {
+        const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', new ProgressStore(null));
+        await client.init({ gameplay: true, activityStartStamp: 1_700_000_000, serverNowStamp: 1_764_000_000 });
+        expect(FakeWorker.instances[0]?.posted[0]?.['buffDispatch']).toBe(
+          search === '?buffDispatch=indexed' ? 'indexed' : 'original');
+      } finally {
+        if (previous) Object.defineProperty(globalThis, 'window', previous);
+        else Reflect.deleteProperty(globalThis, 'window');
+      }
+    });
+
   test('each initialization reads the supplied session progress store', async () => {
     const progress = new ProgressStore(null);
     const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', progress);

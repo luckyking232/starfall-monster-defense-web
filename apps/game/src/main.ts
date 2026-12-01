@@ -300,6 +300,8 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       loadout = event.report;
     } else if (event.name === 'linear-catapult-used') {
       root.dataset['linearCatapultUsed'] = 'true';
+    } else if (event.name === 'buff-dispatch-used') {
+      root.dataset[event.route === 'bullet' ? 'buffBulletUsed' : 'buffTimedUsed'] = 'true';
     } else if (event.name === 'endless-record') {
       endlessRecords.setResult(event);
       syncEndlessRecords();
@@ -498,6 +500,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   const ready = await view.init({gameplay:true,workerBattleClock,...(interpolate && {ruleTelemetry:true}),
     activityStartStamp:ACTIVITY_START_STAMP,serverNowStamp:Math.floor(Date.now()/1000)}).catch(fail);
   if (ready?.linearCatapult !== undefined) root.dataset['linearCatapult'] = ready.linearCatapult ? '1' : '0';
+  if (ready?.buffDispatch) root.dataset['buffDispatch'] = ready.buffDispatch;
   if (workerBattleClock && !stopped) syncWorkerEnvironment();
   await waitingForWorld;
   if (!stopped) finishStartup();

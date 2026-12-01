@@ -235,7 +235,11 @@ function particleBirths(source: ParticleEmitter, time: number, instance: number,
   return alive.filter(({ birth, life }) => source.ring || birth + life > time);
 }
 
-export function particleSamples(source: ParticleEmitter, baseColor: number[], seconds: number, instance: number, emitter: number): ParticleSample[] {
+/** Owned by one live model's authored emitter. Each birth index has a deterministic seed. */
+export type ParticleSpawnCache = Map<number, { size: number; speed: number; shape: ReturnType<typeof shapeAt> }>;
+
+export function particleSamples(source: ParticleEmitter, baseColor: number[], seconds: number, instance: number, emitter: number,
+  spawns?: ParticleSpawnCache): ParticleSample[] {
   const time = seconds * source.speed - source.delay;
   if (time < -1e-6 || !source.limit) return [];
   return particleBirths(source, Math.max(0, time), instance, emitter).map(({ index, birth, life }) => {
@@ -248,9 +252,17 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
     const normalized = age / life;
     const tint = gradient(source.rgb, normalized);
     const alpha = alphaAt(source.alpha, normalized);
-    const startingSize = interpolate(...source.size, random(1));
-    const shape = shapeAt(source.shape, random);
-    const spawnSpeed = evaluateCurve(source.startSpeed, 0, random(5));
+    let spawn = spawns?.get(index);
+    if (!spawn) {
+      spawn = { size: interpolate(...source.size, random(1)), shape: shapeAt(source.shape, random),
+        speed: evaluateCurve(source.startSpeed, 0, random(5)) };
+      if (spawns) {
+        // Continuous emitters reuse live births across draws; expired generations have a bounded lifetime here.
+        if (spawns.size >= 2 * source.limit) spawns.clear();
+        spawns.set(index, spawn);
+      }
+    }
+    const { size: startingSize, shape, speed: spawnSpeed } = spawn;
     const gravity = evaluateCurve(source.gravity, normalized, random(6)) * -9.81;
     const velocity = shape.direction.map((dir, axis) => dir * spawnSpeed +
       evaluateCurve(source.velocity?.[axis], normalized, random(axis + 7))) as Vec3;

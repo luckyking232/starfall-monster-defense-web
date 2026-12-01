@@ -26,7 +26,8 @@ function options() {
     base: { type: 'string' }, proxy: { type: 'string' }, profile: { type: 'string' }, 'expect-commit': { type: 'string' },
     output: {type:'string',default:path.join(app,'test-results','stress-benchmark')},
     'expect-tree': {type:'string'}, 'pause-samples': {type:'string',default:'0'},
-    resources: {type:'boolean'}, 'desktop-window': {type:'boolean'}, 'main-cpu-profile': {type:'boolean'}, help: { type: 'boolean' },
+    resources: {type:'boolean'}, 'desktop-window': {type:'boolean'}, 'submission-window': {type:'boolean'}, 'main-cpu-profile': {type:'boolean'},
+    'manual-start': {type:'boolean'}, headed: {type:'boolean'}, help: { type: 'boolean' },
     'battle-clock': {type:'string'}, 'world-batch': {type:'string'}, 'render-owner': {type:'string'}, 'world-packet': {type:'string'},
     'world-api': {type:'string'},
     'publish-steps': {type:'string'},
@@ -37,6 +38,7 @@ function options() {
     'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'}, 'damage-commands': {type:'string'},
     'damage-flatten': {type:'string'},
     'linear-catapult': {type:'string'},
+    'buff-dispatch': {type:'string'},
   } });
   if (values.help) {
     console.log([
@@ -44,6 +46,9 @@ function options() {
       '                     [--dist PATH | --base URL] [--expect-commit SHA] [--expect-tree TREE] [--output DIR]',
       '                     [--proxy URL|direct] [--profile TEST_PROFILE_PATH]',
       '                     [--desktop-window] (foreground Edge; fixed window after 30 s and the 300 target tier)',
+      '                     [--submission-window] (same fixed window, headless application diagnostic only)',
+      '                     [--manual-start] (wait for a tester to activate this Edge before entering battle)',
+      '                     [--headed] (use a visible window for an independent input or resource diagnostic)',
       '                     [--battle-clock main|worker] [--world-batch legacy|instanced]',
       '                     [--clock-wake timer|message] (already-due Worker slice)',
       '                     [--publish-steps 2|4] (Worker clock publication cap)',
@@ -55,6 +60,7 @@ function options() {
       '                     [--damage-batch 0|1] [--damage-semantic 0|1] [--damage-commands 0|1]',
       '                     [--damage-flatten 0|1] (with --damage-commands 1)',
       '                     [--linear-catapult 0|1] (original or linear Feinisi target selection)',
+      '                     [--buff-dispatch original|indexed] (bullet listeners and timed buff updates)',
       '                     [--pause-samples N] (a separate input-latency run after warmup)',
       '                     [--resources] (separate heap, Wasm and resource lifecycle diagnostics)',
       '                     [--main-cpu-profile] (separate headed main-thread CPU sample after dense-tier warmup)',
@@ -91,10 +97,14 @@ function options() {
   }
   const pauseSamples=Number(values['pause-samples']);
   assert(Number.isSafeInteger(pauseSamples) && pauseSamples>=0, 'Expected a non-negative pause sample count');
-  assert(!values['desktop-window'] || (!pauseSamples && !values.resources),
+  const fixedWindow = values['desktop-window'] || values['submission-window'];
+  assert(!values['submission-window'] || (!values['desktop-window'] && !values.headed),
+    'Choose headless application submissions or a foreground desktop window');
+  assert(!fixedWindow || (!pauseSamples && !values.resources),
     'Use separate runs for --desktop-window, --pause-samples and --resources');
-  assert(!values['main-cpu-profile'] || (!values['desktop-window'] && !pauseSamples && !values.resources),
+  assert(!values['main-cpu-profile'] || (!fixedWindow && !pauseSamples && !values.resources),
     'Collect main-thread CPU profiles in a separate diagnostic run');
+  assert(!values['manual-start'] || values['desktop-window'], '--manual-start uses the desktop window');
   const variant = (key, choices) => {
     const choice = values[key];
     assert(choice === undefined || choices.includes(choice), `--${key} must be ${choices.join(' or ')}`);
@@ -116,6 +126,7 @@ function options() {
     damageCommands: variant('damage-commands', ['0', '1']),
     damageFlatten: variant('damage-flatten', ['0', '1']),
     linearCatapult: variant('linear-catapult', ['0', '1']),
+    buffDispatch: variant('buff-dispatch', ['original', 'indexed']),
   };
   assert(!(variants.damageSemantic === '1' && variants.damageCommands === '1'),
     'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
@@ -125,7 +136,9 @@ function options() {
     variants.publishSteps === '2' && variants.renderOwner === undefined),
   '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
   return { backend: values.backend, durationMs, label, base, proxy, profile, pauseSamples, resources: values.resources,
-    desktopWindow: values['desktop-window'], mainCpuProfile: values['main-cpu-profile'], variants,
+    desktopWindow: values['desktop-window'], submissionWindow: values['submission-window'],
+    mainCpuProfile: values['main-cpu-profile'], manualStart: values['manual-start'],
+    headed: values.headed, variants,
     outputDir:path.resolve(values.output),
     dist:path.resolve(values.dist), expectedCommit:values['expect-commit'], expectedTree:values['expect-tree'] };
 }
@@ -176,6 +189,7 @@ function installObserver({ recordPublications } = {}) {
     world: null, lastFrame: 0, maxOpponents: 0, loadout: null, battleClock: 'main', worldPacket: null,
     pooledWorldPackets: 0, returnedWorldPackets: 0,
     publishSteps: null, publishMode: null, posePublications: 0,
+    buffDispatchUsage: { bullet: null, timed: null },
   };
   const publications = [];
   if (recordPublications) window.builtinPublications = () => publications;
@@ -227,6 +241,7 @@ function installObserver({ recordPublications } = {}) {
         if (data?.protocol === protocol && data.type === 'ready') {
           observation.clockWake = data.clockWake;
           observation.linearCatapultEnabled = data.linearCatapult;
+          observation.buffDispatchMode = data.buffDispatch;
         }
         if (data?.type === 'settled' || data?.type === 'error') {
           const pending = this.pendingTicks.get(data.requestId);
@@ -246,6 +261,10 @@ function installObserver({ recordPublications } = {}) {
         if (data?.type !== 'event') return;
         const event = data.event;
         if (event.name === 'linear-catapult-used') observation.linearCatapultUsed = true;
+        if (event.name === 'buff-dispatch-used' && (event.route === 'bullet' || event.route === 'timed') &&
+            Number.isSafeInteger(event.frame) && event.frame > 0) {
+          observation.buffDispatchUsage[event.route] ??= event.frame;
+        }
         if (event.name === 'start-battle') {
           battleWorker = this;
           observation.battleClock = 'main';
@@ -346,6 +365,8 @@ function observePage() {
       damageFlatten: fgui?.dataset.damageFlatten,
       linearCatapult: observation.linearCatapultEnabled === true ? (observation.linearCatapultUsed ? '1' : 'unused') :
         observation.linearCatapultEnabled === false ? '0' : undefined,
+      buffDispatch: observation.buffDispatchMode === 'indexed' &&
+        !(observation.buffDispatchUsage.bullet && observation.buffDispatchUsage.timed) ? 'unused' : observation.buffDispatchMode,
     },
     ...observation,
   };
@@ -486,7 +507,7 @@ async function main(settings) {
   if (!settings) return;
   const { chromium } = require('playwright');
   const { backend, durationMs, label, proxy, profile, dist, expectedCommit } = settings;
-  const desktop = settings.desktopWindow ? require('./lib/desktop-stress.cjs') : null;
+  const desktop = settings.desktopWindow || settings.submissionWindow ? require('./lib/desktop-stress.cjs') : null;
   fs.mkdirSync(settings.outputDir,{recursive:true});
   const output = name => path.join(settings.outputDir, label + name);
   assert(!fs.existsSync(output('.json')), 'This label already contains benchmark evidence');
@@ -523,7 +544,9 @@ async function main(settings) {
     server = settings.base ? undefined : await serve(dist);
     const base = settings.base ?? new URL(`http://127.0.0.1:${server.address().port}/`);
     result.base = base.href;
-    const headed = !!desktop || settings.mainCpuProfile;
+    const headed = Boolean(settings.desktopWindow || settings.mainCpuProfile || settings.headed);
+    result.headed = headed;
+    if (desktop) result.fixedWindowMode = settings.desktopWindow ? 'desktop-presentation' : 'headless-application';
     const launch = {
       ...(headed || process.platform === 'win32' ? {channel:'msedge'} : {}), headless: !headed,
       args: ['--disable-background-networking', ...(proxy === 'direct' ? ['--no-proxy-server'] : []),
@@ -590,14 +613,40 @@ async function main(settings) {
     }
     if (desktop) {
       playerUrl.searchParams.set('ruleTelemetry', '1');
-      playerUrl.searchParams.set('presentProbe', '1');
+      if (settings.desktopWindow) playerUrl.searchParams.set('presentProbe', '1');
     }
     await page.goto(playerUrl.href, { waitUntil: 'domcontentloaded' });
-    if (desktop) await page.bringToFront();
+    if (settings.desktopWindow) await page.bringToFront();
     result.channel = await page.locator('meta[name="game-channel"]').getAttribute('content');
     if (settings.base?.hostname.endsWith('.github.io')) assert.equal(result.channel, 'test', 'Expected the isolated Pages test game');
     await page.getByRole('region', { name: '魔物抵御战活动主页', exact: true }).waitFor();
     await page.locator('#startup').waitFor({ state: 'detached' });
+    if (settings.manualStart) {
+      result.manualStart = {waitingAt:new Date().toISOString()};
+      flush();
+      await page.evaluate(() => new Promise(resolve => {
+        const title = document.title;
+        document.title = '星落 · 桌面压测准备';
+        const panel = document.createElement('dialog');
+        const start = document.createElement('button');
+        start.type = 'button';
+        start.textContent = '开始桌面压测';
+        start.style.cssText = 'font-size:24px;padding:12px 24px';
+        panel.append(start);
+        document.body.append(panel);
+        panel.addEventListener('cancel', event => event.preventDefault());
+        start.addEventListener('click', event => {
+          if (!event.isTrusted || !document.hasFocus() || document.hidden) return;
+          panel.close();
+          panel.remove();
+          document.title = title;
+          resolve();
+        });
+        panel.showModal();
+      }));
+      result.manualStart.confirmedAt = new Date().toISOString();
+      flush();
+    }
     result.progressBefore = await page.evaluate(progress);
     if (profile) {
       // Match the fresh local browser's settings while keeping the test profile's HTTP cache.
@@ -637,7 +686,8 @@ async function main(settings) {
     assert.deepEqual(first.starts, [{ stageId, stress: true }], 'Unexpected start event or stage');
     result.initial = first;
     flush();
-    if (desktop) desktopCapture = await desktop.runDesktopWindow({ page, durationMs, output, calibration, legacyReadyAt: readyObservedAt });
+    if (desktop) desktopCapture = await desktop.runDesktopWindow({ page, durationMs, output, calibration,
+      legacyReadyAt: readyObservedAt, capturePresentation: Boolean(settings.desktopWindow) });
     if (settings.mainCpuProfile) {
       await page.waitForFunction(() => window.builtinSoak().lastFrame >= 480, undefined, {timeout:240000,polling:250});
       await sleep(Math.max(0, readyObservedAt + 30000 - performance.now()));

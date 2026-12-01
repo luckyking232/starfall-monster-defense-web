@@ -8,7 +8,7 @@ import {
 import { decodeBattlePacket, rememberBattleRenderPacket, releasePendingBattleRenderPacket } from '../../runtime/ui/battle-packet';
 import type { RuleState } from '../engine/protocol';
 import type { BattlePublishMode, BattlePublishSteps } from '../platform/foreground-clock';
-import { BattleVisualJournal } from '../../runtime/ui/battle-visual-history';
+import { BattleVisualJournal, readBattleVisualEvents } from '../../runtime/ui/battle-visual-history';
 import { STAGES } from '../content/stages';
 import { isEndlessStorageEvent, isProgressStorageEvent, ProgressStore, type StorageLike } from '../platform/progress';
 import { localEventKey, scopedStorage } from '../platform/channel';
@@ -146,6 +146,13 @@ export class OriginalUiClient {
       }
     }
     if (this.session && message.session && message.session !== this.session) return;
+    if (message.type === 'visual-packet') {
+      if (message.battleEpoch !== this.activeBattleEpoch) return;
+      const events = readBattleVisualEvents(message.rows);
+      if (events.at(-1)?.sequence !== message.visualSequence) throw new Error('Incomplete battle visual history');
+      message = { protocol: UI_PROTOCOL, session: message.session, type: 'event',
+        event: { name: 'visual-history', battleEpoch: message.battleEpoch, events } };
+    }
     if (message.type === 'world-packet') {
       const { battleEpoch, eventSequence, visualSequence, stateAt, packet, packetBytes, leaseId, session,
         publishSteps, publishMode, publicationKind, publishedAt } = message;
@@ -252,6 +259,7 @@ export class OriginalUiClient {
       damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('damageCommands') === '1'),
       linearCatapult: query?.get('linearCatapult') === '1',
+      buffDispatch: query?.get('buffDispatch') === 'indexed' ? 'indexed' : 'original',
       compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
       worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&
