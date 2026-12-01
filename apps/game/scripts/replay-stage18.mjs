@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -15,6 +16,10 @@ const root = path.resolve(process.env.STARFALL_BENCH_SOURCE ?? app);
 const evidence = path.resolve(process.argv[2] ?? 'test-results/stage18-replay');
 const variants = (process.argv[3] ?? 'canvas,webgl').split(',');
 const stressClip = process.env.STARFALL_BENCH_STRESS_CLIP?.split(',').map(Number);
+const freezeWorld = process.env.STARFALL_BENCH_WORLD_FIXTURE === '1';
+const gpuTiming = process.env.STARFALL_BENCH_GPU_TIMING === '1';
+const renderPhases = process.env.STARFALL_BENCH_RENDER_PHASES === '1';
+if (freezeWorld && !stressClip) throw new Error('World fixtures require a bounded stress clip');
 const clockMode = process.env.STARFALL_BENCH_CLOCK ?? 'fixed';
 const speed = Number(process.env.STARFALL_BENCH_SPEED ?? 1);
 const replaySeed = 70441022;
@@ -50,12 +55,14 @@ function instrumentOverlap(source) {
     `const completion = client.tick(${args});
         if (probeOverlap) paintPendingWorld();
         ${binding}await completion;`);
-  source = replace(source, `    if (worldFrame || !pendingWorld || !running || stopped || document.hidden || modalOpen) return;
-    worldFrame = requestAnimationFrame(() => {`, `    if (probeOverlap || worldFrame || !pendingWorld || !running || stopped || document.hidden || modalOpen) return;
+  source = replace(source,
+    /    if \(worldFrame \|\| (!pendingWorld|\(!pendingWorld && !continuePose\)) \|\| !running \|\| stopped \|\| document.hidden \|\| modalOpen\) return;\n    worldFrame = requestAnimationFrame\(\(\) => \{/,
+    (_match, pendingGuard) => `    if (probeOverlap || worldFrame || ${pendingGuard} || !running || stopped || document.hidden || modalOpen) return;
     worldFrame = requestAnimationFrame(paintPendingWorld);
   }
   function paintPendingWorld(): void {`);
-  return replace(source, '    });\n  }\n  function stopWorldFrame(): void {', '  }\n  function stopWorldFrame(): void {');
+  return replace(source, /    \}\);\n  \}\n  function (redrawWorld|stopWorldFrame)\(\): void \{/,
+    '  }\n  function $1(): void {');
 }
 
 await build({ configFile:false, root, publicDir:false, base:'./',
@@ -65,15 +72,26 @@ await build({ configFile:false, root, publicDir:false, base:'./',
   },
   build: { outDir:dist, target:'es2022', emptyOutDir:false },
   plugins: [{ name:'stage18-draw-probe', enforce:'pre', transform(source,id) {
+    if (renderPhases && id.replaceAll('\\', '/').endsWith('/src/presentation/native-world.ts')) {
+      source = replace(source,/private draw\(state: RuleState(?:, authoritativeState = state)?\): void \{/,
+        '$& const phaseStart=performance.now();');
+      source = replace(source,'const layers = effects.layers(models, state.fixedFrame / 30);',
+        'const sampled=performance.now(); $& const sorted=performance.now();');
+      return replace(source,/\n  }\r?\n\r?\n  reset\(\): void \{/,
+        '\n    window.battleRenderPhases?.push({frame:state.fixedFrame, sprites:commands.length, effects:layers.length, spriteSampleMs:sampled-phaseStart, effectSampleSortMs:sorted-sampled, submitMs:performance.now()-sorted});$&');
+    }
     if (id.replaceAll('\\', '/').endsWith('/src/main.ts')) {
       if (variants.some(variant => variant.endsWith('-overlap'))) source = instrumentOverlap(source);
+      if (source.includes('world?.render(state, markerId)')) {
+        return replace(source,'world?.render(state, markerId)','window.perfDraw(() => world?.render(state, markerId), state)');
+      }
       return source.includes('world?.render(state)')
         ? replace(source, 'world?.render(state)', 'window.perfDraw(() => world?.render(state), state)')
         : replace(source, 'world?.render(event.state)', 'window.perfDraw(() => world?.render(event.state), event.state)');
     }
     if (id.replaceAll('\\', '/').endsWith('/src/ui/original-window.ts')) {
-      return replace(source, 'for (const op of message.ops) this.apply(op);',
-        'const started = performance.now(); for (const op of message.ops) this.apply(op); window.perfOps(message.ops, performance.now() - started);');
+      return replace(source, /for \(const op of message\.ops\) this\.apply\(op(?:, message\.battleEpoch)?\);/,
+        'const started = performance.now(); $& window.perfOps(message.ops, performance.now() - started);');
     }
     if (id.replaceAll('\\', '/').endsWith('/src/presentation/game-audio.ts')) {
       return replace(source, 'else source.start(when, layer.sourceOffsetSeconds ?? 0);',
@@ -89,6 +107,18 @@ const bundle = await rolldown({input:path.join(root,'runtime/ui/host-worker.ts')
   plugins:[{name:'stage18-rule-probe', transform(source,id) {
     const filename = id.replaceAll('\\', '/');
     if (filename.endsWith('/runtime/ui/host.ts')) {
+      if (source.includes('function publishWorld(raw: string)')) {
+        source = replace(source,'const io = options.io ?? defaultIo(options.runtimeBase);',
+          `const io = options.io ?? { ...defaultIo(options.runtimeBase), randomSeed: () => ${replaySeed} };`);
+        source = replace(source,"lua.global.set('__HostCall', hostCall);",
+          "$& self.__perfLua = {}; lua.global.set('__PerfNow', key => { self.__perfLua[key] = performance.now(); });");
+        source = replace(source,'publishWorld(tickBattle(signal.ms));',
+          'self.__perfLua = {start:performance.now()}; publishWorld(tickBattle(signal.ms));');
+        source = source.replaceAll(/\bconst raw = tickSlice!\(/g,'self.__perfLua = {start:performance.now()}; const raw = tickSlice!(');
+        source = replace(source,"const state = raw === '' ? null : decodeBattleSnapshot(raw);",
+          "const data = self.__perfLua; data.luaEnd=performance.now(); data.rawBytes=raw.length; $& data.parseEnd=performance.now(); if (state) state.samplePerf=data;");
+        return replace(source,'options.postMessage(message);','options.postMessage({...message, perfSent:performance.timeOrigin+performance.now()});');
+      }
       const decode = source.includes('decodeBattleSnapshot(tickBattle(signal.ms))') ? 'decodeBattleSnapshot' : 'JSON.parse';
       for (const [before,after] of [
         ['const io = options.io ?? defaultIo(options.runtimeBase);',
@@ -169,8 +199,9 @@ const server = http.createServer((req, res) => {
 });
 
 async function run(browser, origin, variant) {
-  const renderer = variant.replace(/-overlap$/, '');
-  const overlap = variant !== renderer;
+  const baseVariant = variant.replace(/-overlap$/, '');
+  const renderer = ['webgl2','webgl-legacy','webgl2-compact'].includes(baseVariant) ? 'webgl' : baseVariant;
+  const overlap = variant !== baseVariant;
   const label = clockMode === 'fixed' ? `${runId}-${variant}` : `${runId}-${speed}x-${variant}`;
   const context = await browser.newContext({viewport:{width:1334,height:750}});
   const page = await context.newPage();
@@ -186,7 +217,7 @@ async function run(browser, origin, variant) {
     fs.writeFileSync(path.join(evidence, filename), Buffer.from(url.split(',')[1], 'base64'));
     return filename;
   });
-  await page.addInitScript(({captureFrames, clockMode, targetStageId, fixedTickMs, stressClip}) => {
+  await page.addInitScript(({captureFrames, clockMode, targetStageId, fixedTickMs, stressClip, freezeWorld, gpuTiming, renderPhases}) => {
     const schema = 'starfall.monster-defense.progress/1';
     for (let stageId=78000001; !stressClip && stageId<targetStageId; stageId++) {
       const value = JSON.stringify({schema, stageId, settlement:'confirmed_natural_win'});
@@ -206,6 +237,9 @@ async function run(browser, origin, variant) {
     let countDraw2d=0, countFullCanvas=0, countGl=0, countFgui=0, oldRaf=0;
     const originalCanvas = HTMLCanvasElement.prototype.getContext;
     const names = new WeakMap();
+    let timer;
+    if (gpuTiming) perf.gpuTimes = [];
+    if (renderPhases) window.battleRenderPhases = perf.renderPhases = [];
     HTMLCanvasElement.prototype.getContext = function (type, ...args) {
       const c = originalCanvas.call(this, type, ...args);
       if (c && !names.has(c)) {
@@ -214,6 +248,20 @@ async function run(browser, origin, variant) {
         if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
           const ext = c.getExtension('WEBGL_debug_renderer_info');
           perf.graphics.push({type, width:this.width, height:this.height, renderer:ext ? c.getParameter(ext.UNMASKED_RENDERER_WEBGL) : c.getParameter(c.RENDERER)});
+          if (gpuTiming && label === '战场画面') {
+            const modern = type === 'webgl2';
+            const q = c.getExtension(modern ? 'EXT_disjoint_timer_query_webgl2' : 'EXT_disjoint_timer_query');
+            if (q) timer = {context:c,ext:q,modern,pending:[]};
+            perf.gpuTimerSupported = !!q;
+          }
+          const instanced = c.getExtension('ANGLE_instanced_arrays');
+          if (instanced && !names.has(instanced)) {
+            names.set(instanced,'instancing');
+            for (const method of ['drawElementsInstancedANGLE','drawArraysInstancedANGLE']) {
+              const original = instanced[method].bind(instanced);
+              instanced[method] = (...arguments_) => { countGl++; return original(...arguments_); };
+            }
+          }
         }
       }
       return c;
@@ -238,10 +286,40 @@ async function run(browser, origin, variant) {
     }
     let rec;
     window.perfDraw=(draw,state) => {
+      let query;
+      if (timer) {
+        const {context:gl,ext,modern,pending} = timer;
+        const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+        while (pending.length) {
+          const [frame,q] = pending[0];
+          const available = modern ? gl.getQueryParameter(q,gl.QUERY_RESULT_AVAILABLE) : ext.getQueryObjectEXT(q,ext.QUERY_RESULT_AVAILABLE_EXT);
+          if (!disjoint && !available) break;
+          if (disjoint) perf.gpuDisjoint = (perf.gpuDisjoint ?? 0) + 1;
+          else {
+            const ns = modern ? gl.getQueryParameter(q,gl.QUERY_RESULT) : ext.getQueryObjectEXT(q,ext.QUERY_RESULT_EXT);
+            perf.gpuTimes.push({frame,milliseconds:ns/1e6});
+          }
+          if (modern) gl.deleteQuery(q); else ext.deleteQueryEXT(q);
+          pending.shift();
+        }
+        if (!disjoint && !gl.isContextLost() && pending.length<4 && state.fixedFrame%4===0) {
+          query=modern ? gl.createQuery() : ext.createQueryEXT();
+          if (query) {
+            if (modern) gl.beginQuery(ext.TIME_ELAPSED_EXT,query); else ext.beginQueryEXT(ext.TIME_ELAPSED_EXT,query);
+          }
+        }
+      }
       const t=performance.now(), prevGl=countGl, prev2d=countDraw2d, prevCopies=countFullCanvas;
-      draw();
+      let drew;
+      try { drew = draw(); }
+      finally {
+        if (query) {
+          if (timer.modern) timer.context.endQuery(timer.ext.TIME_ELAPSED_EXT); else timer.ext.endQueryEXT(timer.ext.TIME_ELAPSED_EXT);
+          timer.pending.push([state.fixedFrame,query]);
+        }
+      }
       const record = frameRecords.get(state);
-      if (!record) return;
+      if (!record) return drew;
       record.drawMs=performance.now()-t;
       record.drawDelta=lastDraw ? t-lastDraw : null;
       record.drawStarted=t;
@@ -255,6 +333,7 @@ async function run(browser, origin, variant) {
         perf.captureWrites.push(window.persistReplayCapture(state.fixedFrame, canvas.toDataURL('image/png'))
           .then(filename => { perf.captures[state.fixedFrame] = filename; }));
       }
+      return drew;
     };
     window.perfOps=(ops,ms)=> {
       if (rec) { rec.opsMs=(rec.opsMs??0)+ms; }
@@ -269,11 +348,19 @@ async function run(browser, origin, variant) {
     }
     requestAnimationFrame(raf);
     const NativeWorker=window.Worker;
+    const fixture = freezeWorld ? {messages:[],inputs:[]} : null;
+    if (fixture) perf.fixture = fixture;
     window.Worker=class extends NativeWorker {
       constructor(url, options) {
         super(url, options);
-        this.addEventListener('message', ({data:d})=> {
+        const observe = ({data:d})=> {
           const received=performance.timeOrigin+performance.now();
+          if (fixture) {
+            const frame = d.event?.state?.fixedFrame ?? d.event?.frame ?? perf.frame ?? 0;
+            if (frame >= stressClip[0] && frame <= stressClip[1] && (d.type === 'event' || d.type === 'ops')) {
+              fixture.messages.push({frame,requestId:d.requestId,event:d.event,ops:d.ops});
+            }
+          }
           if (d.type==='error') perf.errors.push(d.message);
           if (d.type==='open' && d.window==='Activity17MiniGameChoice2Window') {
             perf.chooser=d.tree.children.find(node=>node.name==='Main')?.children.find(node=>node.name==='TipsList')?.id;
@@ -330,9 +417,17 @@ async function run(browser, origin, variant) {
             if (Number.isFinite(rec.frame)) perf.ticks.push(rec);
             rec=null;
           }
+        };
+        this.addEventListener('message',observe);
+        window.addEventListener('starfall:compact-world', ({detail}) => {
+          perf.compactPackets = (perf.compactPackets ?? 0) + 1;
+          observe({data:{type:'event',event:detail,requestId:rec?.requestId}});
         });
       }
       postMessage(message,...extra){
+        if (fixture && message.type !== 'init' && message.signal?.kind !== 'tick' && (perf.frame ?? 0) <= stressClip[1]) {
+          fixture.inputs.push({frame:perf.frame ?? 0,type:message.type,componentId:message.componentId,signal:message.signal});
+        }
         if (message.type==='presentation' && message.signal.kind==='tick') {
           rec={requestId:message.requestId,started:performance.now(),realDelta:message.signal.ms};
           if (clockMode === 'fixed' && !message.signal.resume) message.signal.ms=fixedTickMs;
@@ -341,8 +436,13 @@ async function run(browser, origin, variant) {
         return super.postMessage(message,...extra);
       }
     };
-  },{captureFrames, clockMode, targetStageId, fixedTickMs, stressClip});
-  await page.goto(`${origin}?world=${renderer}${overlap ? '&probeOverlap' : ''}`);
+  },{captureFrames, clockMode, targetStageId, fixedTickMs, stressClip, freezeWorld, gpuTiming, renderPhases});
+  const controls = new URLSearchParams({world:renderer});
+  if (baseVariant.startsWith('webgl2')) controls.set('worldApi','webgl2');
+  if (baseVariant === 'webgl2-compact') controls.set('worldPacket','compact');
+  if (baseVariant === 'webgl-legacy') controls.set('worldBatch','0');
+  if (overlap) controls.set('probeOverlap','1');
+  await page.goto(origin+'?'+controls);
   const click=async(x,y)=> {
     const canvas=page.locator('#app canvas:visible').last();
     await canvas.waitFor();
@@ -432,7 +532,9 @@ async function run(browser, origin, variant) {
     const {captureWrites, ...recorded} = window.gamePerf;
     await Promise.all(captureWrites);
     return {...recorded,userAgent:navigator.userAgent,dpr:window.devicePixelRatio,
-      screen:[innerWidth,innerHeight],worldRenderer:document.querySelector('canvas[aria-label="战场画面"]').dataset.renderer ?? 'baseline'};
+      screen:[innerWidth,innerHeight],worldRenderer:document.querySelector('canvas[aria-label="战场画面"]').dataset.renderer ?? 'baseline',
+      worldApi:document.querySelector('canvas[aria-label="战场画面"]').dataset.worldApi,
+      effectBatching:document.querySelector('canvas[aria-label="战场画面"]').dataset.effectBatching};
   });
   data.picks=picks;
   data.clockMode=clockMode;
@@ -442,6 +544,15 @@ async function run(browser, origin, variant) {
   data.pauseCheck=pauseCheck;
   data.pageErrors=errors;
   data.audioWarnings=audioWarnings;
+  if (data.fixture) {
+    const filename = label + '-world.json.gz';
+    const worlds = data.fixture.messages.filter(message => message.event?.name === 'world');
+    const seen = new Set(worlds.map(message => message.event.state.fixedFrame));
+    if (captureFrames.some(frame => !seen.has(frame))) throw new Error('Incomplete world fixture');
+    const compressed = gzipSync(JSON.stringify({seed:replaySeed, range:stressClip, ...data.fixture}));
+    fs.writeFileSync(path.join(evidence,filename),compressed,{flag:'wx'});
+    data.fixture = {filename, worlds:worlds.length, sha256:createHash('sha256').update(compressed).digest('hex')};
+  }
   fs.writeFileSync(path.join(evidence, `${label}.json`),JSON.stringify(data));
   console.log(variant, 'complete', {ticks:data.ticks.length, frame:data.frame,picks, errors:data.errors,pageErrors:errors,renderers:data.graphics});
   await context.close();
@@ -451,6 +562,8 @@ async function run(browser, origin, variant) {
   const soundChecked = data.audioStarts.some(start => start.kind === 'sfx' && start.samples > 0) &&
     data.audioStarts.some(start => start.kind === 'bgm' && start.loop && start.samples > 0);
   if (errors.length || data.errors.length || data.frame < endFrame || !reachedRenderer ||
+      (baseVariant.startsWith('webgl2') && data.worldApi !== 'webgl2') ||
+      (baseVariant === 'webgl2-compact' && !data.compactPackets) ||
       (stressClip && (!data.stress || data.speedIndex !== gameSpeed)) ||
       (requireAudio && (!soundChecked || audioWarnings.length)) ||
       (clockMode === 'fixed' && missingCaptures.length)) {

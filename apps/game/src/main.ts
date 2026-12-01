@@ -3,6 +3,8 @@ import { ProgressStore } from './platform/progress';
 import { scopedStorage } from './platform/channel';
 import { installViewportTracking } from './platform/viewport';
 import { NativeBattlefield } from './presentation/native-world';
+import { createBattlefield, type Battlefield } from './presentation/offscreen-world';
+import { battlePosePair, sampleBattlePose, type BattlePosePair, type PublishedBattlePose } from './presentation/battle-interpolation';
 import { WorldFrameTime } from './presentation/world-frame-time';
 import { ForegroundClock } from './platform/foreground-clock';
 import { StressSession } from './presentation/stress-session';
@@ -61,8 +63,11 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   const endlessRecords = new EndlessRecordView(root);
   root.append(battleWait.root);
   worldLayer.hidden = true;
-  let world: NativeBattlefield | null = null;
-  const normalRenderer = new URLSearchParams(location.search).get('world') === 'webgl' ? 'webgl' : 'canvas';
+  let world: Battlefield | null = null;
+  const options = new URLSearchParams(location.search);
+  const normalRenderer = options.get('world') === 'webgl' ? 'webgl' : 'canvas';
+  const workerBattleClock = options.get('battleClock') === 'worker';
+  const interpolate = workerBattleClock && options.get('publishSteps') === '2' && options.get('interpolate') === '1';
   let worldRenderer = normalRenderer;
   let economy = false;
   let generation = 0;
@@ -76,6 +81,17 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   let drewWorld = false;
   let latestWorld: RuleState | undefined;
   let pendingWorld: RuleState | undefined;
+  const measuredWorlds = new WeakMap<RuleState,{event: Extract<UiEvent,{name:'world'}>; submitId: number}>();
+  let measuredEpoch: number | undefined;
+  let measuredFrame = -1;
+  let submissionId = 0;
+  let submissionSequence = 0;
+  let nativeTimeScale = 0;
+  let publishedPose: PublishedBattlePose | undefined;
+  let posePair: BattlePosePair | undefined;
+  let continuePose = false;
+  let displaySampleId = 0;
+  let lastDisplay: { authoritativeId: number; frame: number; id: number } | undefined;
   let clockEpoch = 0;
   const clock = new ForegroundClock();
   let tickBusy = false;
@@ -93,7 +109,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       world = null;
     }
     worldRenderer = renderer;
-    const prepared = world ??= new NativeBattlefield(worldLayer,renderer === 'webgl', {restored: redrawWorld, fail});
+    const prepared = world ??= createBattlefield(worldLayer,renderer === 'webgl', {restored: redrawWorld, rendered:recordWorld, fail});
     prepared.setEconomy(economy);
     return prepared.prepareStage(stageId).catch(error => {
       if (world === prepared && generation === preparedGeneration) {
@@ -185,37 +201,75 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       if (!scheduled && running && !document.hidden && !modalOpen && !stopped) scheduled = requestAnimationFrame(tick);
     }
   }
+  interface DisplayMetadata { displaySampleId: number; displayFrame: number; poseAt: number; interpolationDelayMs: number }
+  function recordWorld(state: RuleState, submittedAt: number, display?: DisplayMetadata): void {
+    if (!running || stopped || document.hidden || modalOpen) return;
+    drewWorld = true;
+    const now = submittedAt - performance.timeOrigin;
+    if (state.paused) frameTime.reset();
+    else frameTime.rendered(now);
+    if (!stress.metrics) return;
+    if (state.paused || state.fixedFrame <= 0 || activeKey !== 'MiniGameBattleUIWindow') {
+      stress.interrupt(now);
+      stressReport.setLive(false);
+      return;
+    }
+    const canvas = worldLayer.firstElementChild as HTMLCanvasElement | null;
+    if (!canvas) return;
+    const measured = measuredWorlds.get(state);
+    if (measured) {
+      const {battleEpoch,eventSequence,stateAt} = measured.event;
+      window.dispatchEvent(new CustomEvent('starfall:world-submit', {detail: {
+        at:submittedAt, frame:state.fixedFrame, submitId:measured.submitId, submissionSequence:++submissionSequence,
+        battleEpoch, eventSequence, stateAt, ...display,
+      }}));
+    }
+    stress.rendered(now,state,{renderer:canvas.dataset['renderer'] ?? 'canvas',
+      width:canvas.width,height:canvas.height,speed:state.speedIndex ?? 1});
+    stressReport.setLive(true);
+    stressReport.frame(now,stress.metrics);
+  }
   function scheduleWorldFrame(): void {
-    if (worldFrame || !pendingWorld || !running || stopped || document.hidden || modalOpen) return;
+    if (worldFrame || (!pendingWorld && !continuePose) || !running || stopped || document.hidden || modalOpen) return;
     worldFrame = requestAnimationFrame(() => {
       worldFrame = 0;
-      const state = pendingWorld;
+      const state = pendingWorld ?? (continuePose ? latestWorld : undefined);
+      const hasPublication = !!pendingWorld;
       pendingWorld = undefined;
+      continuePose = false;
       if (!state || !running || stopped || document.hidden || modalOpen) return;
       try {
-        drewWorld = world?.render(state) === true;
-        if (!drewWorld) {
+        const measured = measuredWorlds.get(state);
+        const markerId = measured?.submitId;
+        const surface = worldLayer.firstElementChild as HTMLCanvasElement | null;
+        const canInterpolate = interpolate && surface?.dataset['renderer'] === 'webgl' && !world?.asynchronous &&
+          measured?.event.publishSteps === 2 && measured.event.stateAt !== undefined && markerId !== undefined;
+        if (canInterpolate) {
+          if (surface.dataset['interpolate'] !== '1') surface.dataset['interpolate'] = '1';
+          const instant = performance.timeOrigin + performance.now();
+          const pair = nativeTimeScale === 2 && activeKey === 'MiniGameBattleUIWindow' && posePair?.latest.state === state
+            ? posePair : undefined;
+          const sample = pair ? sampleBattlePose(pair, instant) : undefined;
+          const frame = sample?.displayFrame ?? state.fixedFrame;
+          const previous = lastDisplay;
+          const repeated = previous?.authoritativeId === markerId && previous.frame === frame;
+          if (!hasPublication && repeated) return;
+          const id = repeated ? previous.id : ++displaySampleId;
+          if (world?.render(sample?.state ?? state, id, state)) {
+            lastDisplay = { authoritativeId: markerId, frame, id };
+            recordWorld(state, performance.timeOrigin + performance.now(), {
+              displaySampleId:id, displayFrame:frame, poseAt:sample?.poseAt ?? measured.event.stateAt!,
+              interpolationDelayMs:sample?.delayMs ?? 0,
+            });
+            continuePose = !!sample;
+            if (continuePose) scheduleWorldFrame();
+          }
+        } else if (world?.render(state, markerId)) recordWorld(state, performance.timeOrigin + performance.now());
+        else if (!world?.asynchronous) {
+          drewWorld = false;
           if (state.paused) frameTime.reset();
           // A render outage during visible battle is part of the next real frame interval.
           stressReport.setLive(false);
-          return;
-        }
-        if (state.paused) frameTime.reset();
-        else frameTime.rendered(performance.now());
-        if (stress.metrics) {
-          if (state.paused || state.fixedFrame <= 0 || activeKey !== 'MiniGameBattleUIWindow') {
-            stress.interrupt(performance.now());
-            stressReport.setLive(false);
-          } else {
-            const canvas = worldLayer.firstElementChild as HTMLCanvasElement | null;
-            if (canvas) {
-              const now = performance.now();
-              stress.rendered(now,state,{renderer:canvas.dataset['renderer'] ?? 'canvas',
-                width:canvas.width,height:canvas.height,speed:state.speedIndex ?? 1});
-              stressReport.setLive(true);
-              stressReport.frame(now,stress.metrics);
-            }
-          }
         }
       }
       catch (error) { fail(error); }
@@ -226,6 +280,8 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     scheduleWorldFrame();
   }
   function stopWorldFrame(): void {
+    publishedPose = posePair = undefined;
+    continuePose = false;
     drewWorld = false;
     frameTime.reset();
     if (stress.metrics) {
@@ -253,6 +309,9 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       clearTimeout(noticeTimer);
       noticeTimer = window.setTimeout(() => { notice.textContent = ''; },2200);
     } else if (event.name === 'start-battle') {
+      submissionSequence = 0;
+      displaySampleId = 0;
+      lastDisplay = undefined;
       if (event.stress) {
         loadout = null;
         stress.begin();
@@ -280,13 +339,34 @@ async function bootstrap(root: HTMLElement): Promise<void> {
         if (queuedMusic && !musicSkipped) audio.handle(queuedMusic);
         queuedMusic = undefined;
         if (view.runtime.views.has('BattleLoadingWindow')) battleWait.close();
-        clock.reset(performance.now());
-        unfinishedTick = false;
         scheduleWorldFrame();
-        if (!document.hidden && !modalOpen) scheduled = requestAnimationFrame(tick);
+        if (workerBattleClock && event.battleEpoch !== undefined) {
+          void client.presentationReady(event.battleEpoch).catch(fail);
+        } else {
+          clock.reset(performance.now());
+          unfinishedTick = false;
+          if (!document.hidden && !modalOpen) scheduled = requestAnimationFrame(tick);
+        }
       }).catch(fail);
     } else if (event.name === 'world') {
+      if (event.stateAt !== undefined) {
+        if (event.battleEpoch !== measuredEpoch || event.state.fixedFrame !== measuredFrame) submissionId++;
+        measuredEpoch = event.battleEpoch;
+        measuredFrame = event.state.fixedFrame;
+        measuredWorlds.set(event.state,{event,submitId:submissionId});
+      }
+      if (interpolate && nativeTimeScale === 2 && !event.state.paused && !event.state.choice && !event.state.terminal &&
+          event.publishSteps === 2 && event.battleEpoch !== undefined && event.stateAt !== undefined && event.publishedAt !== undefined) {
+        const pose = { state:event.state, at:event.stateAt, publishedAt:event.publishedAt,
+          battleEpoch:event.battleEpoch, publishSteps:event.publishSteps };
+        posePair = publishedPose ? battlePosePair(publishedPose, pose) : undefined;
+        publishedPose = pose;
+      } else {
+        publishedPose = posePair = undefined;
+        continuePose = false;
+      }
       view.setTransitionTimeScale(event.state.paused ? 0 : event.state.speedIndex ?? 1);
+      if (pendingWorld && pendingWorld !== event.state) world?.remember?.(pendingWorld);
       pendingWorld = latestWorld = event.state;
       scheduleWorldFrame();
     } else if (event.name === 'battle-close') {
@@ -349,7 +429,8 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     stressSummary: () => stress.summary(),
     modalChanged(open) {
       modalOpen = open;
-      if (open && running) clock.suspend(performance.now(), activeKey === 'MiniGameBattleUIWindow');
+      if (workerBattleClock) syncWorkerEnvironment();
+      else if (open && running) clock.suspend(performance.now(), activeKey === 'MiniGameBattleUIWindow');
       uiLayer.inert = open;
       worldLayer.inert = open;
       clockEpoch++;
@@ -357,9 +438,11 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       stopWorldFrame();
       view.setPaused(open || document.hidden);
       if (!open && running && !document.hidden && !stopped) {
-        clock.resume(performance.now());
         scheduleWorldFrame();
-        scheduled = requestAnimationFrame(tick);
+        if (!workerBattleClock) {
+          clock.resume(performance.now());
+          scheduled = requestAnimationFrame(tick);
+        }
       }
     },
   });
@@ -368,7 +451,12 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   client.onMessage((message) => {
     if (message.type === 'event' && message.event.name === 'battle-clock') {
       const { at, timeScale } = message.event;
-      clock.setTimeScale(at - performance.timeOrigin, timeScale,
+      nativeTimeScale = timeScale;
+      if (timeScale !== 2) {
+        publishedPose = posePair = undefined;
+        continuePose = false;
+      }
+      if (!workerBattleClock) clock.setTimeScale(at - performance.timeOrigin, timeScale,
         running && !document.hidden && !modalOpen && activeKey === 'MiniGameBattleUIWindow');
     }
     if (stress.metrics && running && !document.hidden && !modalOpen && activeKey === 'MiniGameBattleUIWindow' && message.type === 'ops') {
@@ -380,12 +468,20 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     if (message.type !== 'open' && message.type !== 'close') return;
     void view.idle().then(syncLayers).catch(fail);
   });
+  function syncWorkerEnvironment(): void {
+    if (client.sessionId) void client.environment(document.hidden, modalOpen).catch(fail);
+  }
   document.addEventListener('visibilitychange',() => {
     if (stopped) return;
     clockEpoch++;
     view.setPaused(document.hidden || modalOpen);
     cancelAnimationFrame(scheduled);
     stopWorldFrame();
+    if (workerBattleClock) {
+      syncWorkerEnvironment();
+      if (!document.hidden && !modalOpen) scheduleWorldFrame();
+      return;
+    }
     if (!running) return;
     if (document.hidden) {
       clock.suspend(performance.now(), activeKey === 'MiniGameBattleUIWindow');
@@ -397,7 +493,9 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     scheduleWorldFrame();
     scheduled = requestAnimationFrame(tick);
   });
-  await view.init({gameplay:true,activityStartStamp:ACTIVITY_START_STAMP,serverNowStamp:Math.floor(Date.now()/1000)}).catch(fail);
+  await view.init({gameplay:true,workerBattleClock,...(interpolate && {ruleTelemetry:true}),
+    activityStartStamp:ACTIVITY_START_STAMP,serverNowStamp:Math.floor(Date.now()/1000)}).catch(fail);
+  if (workerBattleClock && !stopped) syncWorkerEnvironment();
   await waitingForWorld;
   if (!stopped) finishStartup();
 }

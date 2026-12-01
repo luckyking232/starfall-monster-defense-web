@@ -5,6 +5,10 @@ import {
   type UiLevelUpResult,
   type UiReadyMessage,
 } from '../../runtime/ui/protocol';
+import { decodeBattlePacket, rememberBattleRenderPacket, releasePendingBattleRenderPacket } from '../../runtime/ui/battle-packet';
+import type { RuleState } from '../engine/protocol';
+import type { BattlePublishMode, BattlePublishSteps } from '../platform/foreground-clock';
+import { BattleVisualJournal } from '../../runtime/ui/battle-visual-history';
 import { STAGES } from '../content/stages';
 import { isEndlessStorageEvent, isProgressStorageEvent, ProgressStore, type StorageLike } from '../platform/progress';
 import { localEventKey, scopedStorage } from '../platform/channel';
@@ -22,6 +26,13 @@ export interface OriginalUiInitOptions {
   activityStartStamp: number;
   serverNowStamp: number;
   gameplay?: boolean;
+  ruleTelemetry?: boolean;
+  workerBattleClock?: boolean;
+  publishSteps?: BattlePublishSteps;
+  publishMode?: BattlePublishMode;
+  semanticDamage?: boolean;
+  compactWorldPackets?: boolean;
+  worldPacketPool?: boolean;
 }
 
 interface Pending {
@@ -42,6 +53,12 @@ export class OriginalUiClient {
   private readonly listeners = new Set<(message: UiHostMessage) => void>();
   private sequence = 0;
   private session = '';
+  private battleEpoch = 0;
+  private activeBattleEpoch: number | undefined;
+  private lastWorldSequence = 0;
+  private visualJournal: BattleVisualJournal | undefined;
+  private pendingPacketState: RuleState | undefined;
+  private workerBattleClock = false;
   private progressSlotId = '';
   private endlessRun: { runId: string; slotId: string } | null = null;
   private stress = false;
@@ -89,6 +106,11 @@ export class OriginalUiClient {
     for (const listener of this.listeners) listener(envelope);
   }
 
+  private retirePendingPacket(): void {
+    if (this.pendingPacketState) releasePendingBattleRenderPacket(this.pendingPacketState);
+    this.pendingPacketState = undefined;
+  }
+
   private receive(message: UiHostMessage): void {
     if (message.protocol !== UI_PROTOCOL) return;
     if (message.type === 'ready') {
@@ -123,12 +145,42 @@ export class OriginalUiClient {
       }
     }
     if (this.session && message.session && message.session !== this.session) return;
+    if (message.type === 'world-packet') {
+      const { battleEpoch, eventSequence, visualSequence, stateAt, packet, packetBytes, leaseId, session,
+        publishSteps, publishMode, publicationKind, publishedAt } = message;
+      const recycle = leaseId === undefined ? undefined : (returned: ArrayBuffer) => {
+        if (!this.closed && returned.byteLength) this.worker.postMessage({
+          protocol: UI_PROTOCOL, type: 'return-world-packet', session, leaseId, packet: returned,
+        }, [returned]);
+      };
+      if (battleEpoch !== this.activeBattleEpoch || eventSequence <= this.lastWorldSequence) {
+        recycle?.(packet);
+        return;
+      }
+      const event = { name: 'world', state: decodeBattlePacket(packet, packetBytes), battleEpoch, eventSequence, stateAt,
+        ...(publishSteps !== undefined && { publishSteps }), ...(publishMode && { publishMode }),
+        ...(publicationKind && { publicationKind }), ...(publishedAt !== undefined && { publishedAt }) } as const;
+      (this.visualJournal ??= new BattleVisualJournal()).associate(event.state, visualSequence);
+      this.retirePendingPacket();
+      if (recycle) this.pendingPacketState = event.state;
+      rememberBattleRenderPacket(event.state, packet, packetBytes, recycle);
+      this.lastWorldSequence = eventSequence;
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('starfall:compact-world', { detail: event }));
+      message = { type: 'event', protocol: UI_PROTOCOL, session: message.session, event };
+    }
     if (message.type === 'event' && this.session && this.progressSlotId) {
       const event = message.event;
-      if (event.name === 'clear-earned' && !this.stress) {
+      if (event.name === 'visual-history') {
+        if (event.battleEpoch === this.activeBattleEpoch) (this.visualJournal ??= new BattleVisualJournal()).append(event.events);
+      } else if (event.name === 'clear-earned' && !this.stress) {
         const saved = this.progressStore.commitClear(event.stageId, this.progressSlotId, event.assisted ? 'assisted' : 'natural');
         if (!saved.persistent) this.notify({ name: 'progress-save-failed' });
       } else if (event.name === 'start-battle') {
+        this.activeBattleEpoch = event.battleEpoch;
+        this.retirePendingPacket();
+        this.lastWorldSequence = 0;
+        this.visualJournal = undefined;
+        if (event.battleEpoch !== undefined) this.battleEpoch = event.battleEpoch;
         this.stress = event.stress === true;
         this.endlessRun = event.stageId === ENDLESS_STAGE && !this.stress ? {
           runId: newRunId(), slotId: this.progressSlotId,
@@ -142,6 +194,9 @@ export class OriginalUiClient {
         this.notify({ name: 'endless-record', runId, source: event.endless.source, newRecord: saved.newRecord });
         if (!saved.persistent) this.notify({ name: 'progress-save-failed', endless: true });
       } else if (event.name === 'battle-close') {
+        this.activeBattleEpoch = undefined;
+        this.retirePendingPacket();
+        this.visualJournal = undefined;
         this.endlessRun = null;
         this.stress = false;
       }
@@ -162,19 +217,41 @@ export class OriginalUiClient {
     const requestId = ++this.sequence;
     return new Promise((resolve, reject) => {
       this.pending.set(requestId, { resolve, reject });
-      this.worker.postMessage({ protocol: UI_PROTOCOL, type, requestId, ...fields });
+      const battle = this.workerBattleClock && (type === 'click' || type === 'presentation') ? { battleEpoch: this.battleEpoch } : {};
+      this.worker.postMessage({ protocol: UI_PROTOCOL, type, requestId, ...battle, ...fields });
     });
   }
 
   init(options: OriginalUiInitOptions): Promise<UiReadyMessage> {
     if (this.closed) return Promise.reject(new Error('OriginalUiClient is disposed'));
     this.session = '';
+    this.battleEpoch = 0;
+    this.activeBattleEpoch = undefined;
+    this.retirePendingPacket();
+    this.lastWorldSequence = 0;
+    this.visualJournal = undefined;
+    this.workerBattleClock = options.workerBattleClock === true;
     this.endlessRun = null;
     this.stress = false;
     this.progressSlotId = this.progressStore.listSlots().activeSlotId;
     const progress = this.progressStore.load(this.progressSlotId);
+    const query = typeof window === 'undefined' ? undefined : new URLSearchParams(window.location.search);
+    const publishMode = options.publishMode ?? (query?.get('publishMode') === 'pose' ? 'pose' : 'full');
+    const querySteps = query?.get('publishSteps');
     const fields: Record<string, unknown> = {
       gameplay: options.gameplay === true,
+      ruleTelemetry: options.ruleTelemetry ?? (typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('ruleTelemetry') === '1'),
+      workerBattleClock: this.workerBattleClock,
+      clockWake: query?.get('clockWake') === 'message' ? 'message' : 'timer',
+      publishSteps: options.publishSteps ?? (querySteps === '4' ? 4 : querySteps === '2' || publishMode === 'pose' ? 2 : 4),
+      publishMode,
+      semanticDamage: options.semanticDamage ?? (typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('damageSemantic') === '1'),
+      compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
+      worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('worldPacketPool') === '1'),
       activityStartStamp: options.activityStartStamp,
       serverNowStamp: options.serverNowStamp,
       clearedStageIds: progress.clearedStageIds,
@@ -185,8 +262,8 @@ export class OriginalUiClient {
     return this.request('init', fields) as Promise<UiReadyMessage>;
   }
 
-  click(componentId: number): Promise<void> {
-    return this.request('click', { session: this.session, componentId }) as Promise<void>;
+  click(componentId: number, battleEpoch?: number): Promise<void> {
+    return this.request('click', { session: this.session, componentId, ...(battleEpoch !== undefined && { battleEpoch }) });
   }
 
   tick(ms: number, stepBudget?: number, resume = false, timeScale?: number): Promise<true | undefined> {
@@ -211,12 +288,20 @@ export class OriginalUiClient {
     return this.request('presentation', { session: this.session, signal: { kind: 'background' } });
   }
 
-  windowShown(rootId: number): Promise<void> {
-    return this.request('presentation', { session: this.session, signal: { kind: 'shown', rootId } });
+  environment(hidden: boolean, settings: boolean): Promise<void> {
+    return this.request('presentation', { session: this.session, signal: { kind: 'environment', hidden, settings } });
   }
 
-  transition(playId: number, label?: string): Promise<void> {
-    return this.request('presentation', { session: this.session, signal: { kind: 'transition', playId, label } });
+  presentationReady(battleEpoch: number): Promise<void> {
+    return this.request('presentation', { session: this.session, battleEpoch, signal: { kind: 'presentation-ready' } });
+  }
+
+  windowShown(rootId: number, battleEpoch?: number): Promise<void> {
+    return this.request('presentation', { session: this.session, ...(battleEpoch !== undefined && { battleEpoch }), signal: { kind: 'shown', rootId } });
+  }
+
+  transition(playId: number, label?: string, battleEpoch?: number): Promise<void> {
+    return this.request('presentation', { session: this.session, ...(battleEpoch !== undefined && { battleEpoch }), signal: { kind: 'transition', playId, label } });
   }
 
   async dispose(): Promise<void> {

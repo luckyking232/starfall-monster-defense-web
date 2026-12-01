@@ -1,14 +1,52 @@
 import { createOriginalUiHost, type OriginalUiHost } from './host';
 import { UI_PROTOCOL, type UiClientRequest, type UiHostMessage } from './protocol';
+import { MessageWake } from './worker-wake';
 
 const scope = self as unknown as {
   location: Location;
-  postMessage(message: UiHostMessage): void;
+  postMessage(message: UiHostMessage, transfer?: Transferable[]): void;
   onmessage: ((event: MessageEvent) => void) | null;
 };
 
 let host: OriginalUiHost | null = null;
 let serial: Promise<void> = Promise.resolve();
+let battleTimer: ReturnType<typeof setTimeout> | undefined;
+let dueWake: MessageWake | undefined;
+let advancingBattle = false;
+let battleFailed = false;
+
+function scheduleBattle(): void {
+  const delay = battleFailed ? null : host?.battleTickDelay() ?? null;
+  if (delay === null) {
+    clearTimeout(battleTimer);
+    battleTimer = undefined;
+    dueWake?.cancel();
+  } else if (battleTimer === undefined && !dueWake?.pending && !advancingBattle) {
+    const advance = () => {
+      battleTimer = undefined;
+      advancingBattle = true;
+      const scheduledHost = host;
+      enqueue(async () => {
+        try {
+          if (scheduledHost === host) await host?.advanceBattle();
+        } catch (error) {
+          battleFailed = true;
+          throw error;
+        } finally {
+          advancingBattle = false;
+        }
+      });
+    };
+    if (delay <= 0 && dueWake) dueWake.request(advance);
+    else battleTimer = setTimeout(advance, delay);
+  }
+}
+
+function enqueue(run: () => Promise<void>): void {
+  serial = serial.then(run).catch((error) => {
+    scope.postMessage(errorMessage(error));
+  }).then(scheduleBattle);
+}
 
 function errorMessage(error: unknown, requestId?: number): UiHostMessage {
   const err = error as Error & { code?: string };
@@ -27,11 +65,14 @@ function validStamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-async function handle(message: UiClientRequest): Promise<void> {
+async function handle(message: Exclude<UiClientRequest, { type: 'return-world-packet' }>): Promise<void> {
   if (message?.protocol !== UI_PROTOCOL) return;
   const { type, requestId } = message;
   try {
     if (type === 'init') {
+      dueWake?.close();
+      dueWake = message.workerBattleClock && message.clockWake === 'message' ? new MessageWake() : undefined;
+      battleFailed = false;
       if (host) {
         await host.dispose();
         host = null;
@@ -54,7 +95,11 @@ async function handle(message: UiClientRequest): Promise<void> {
         throw error;
       }
       host = createOriginalUiHost({
-        postMessage: (outgoing) => scope.postMessage(outgoing),
+        postMessage: (outgoing, transfer) => {
+          if (outgoing.type === 'ready') scope.postMessage({...outgoing,clockWake:dueWake ? 'message' : 'timer'});
+          else if (transfer) scope.postMessage(outgoing, transfer);
+          else scope.postMessage(outgoing);
+        },
         runtimeBase: base.href,
         activityStartStamp: message.activityStartStamp,
         serverNowStamp: message.serverNowStamp,
@@ -62,6 +107,13 @@ async function handle(message: UiClientRequest): Promise<void> {
         assistedStageIds: message.assistedStageIds ?? [],
         allUnlocked: message.allUnlocked === true,
         gameplay: message.gameplay === true,
+        ruleTelemetry: message.ruleTelemetry === true,
+        workerBattleClock: message.workerBattleClock === true,
+        ...(message.publishSteps === 2 || message.publishSteps === 4 ? { publishSteps: message.publishSteps } : {}),
+        publishMode: message.publishMode === 'pose' ? 'pose' : 'full',
+        semanticDamage: message.semanticDamage === true,
+        compactWorldPackets: message.compactWorldPackets === true,
+        worldPacketPool: message.worldPacketPool === true,
       });
       await host.init(requestId);
       return;
@@ -72,15 +124,24 @@ async function handle(message: UiClientRequest): Promise<void> {
         error.code = 'not-ready';
         throw error;
       }
-      await host.click(requestId, message.session, message.componentId);
+      const target = host;
+      await target.runBattleControl(requestId, message.battleEpoch, 'click',
+        () => target.click(requestId, message.session, message.componentId));
       return;
     }
     if (type === 'presentation') {
       if (!host) throw new Error('UI host is not initialised');
-      await host.present(requestId, message.session, message.signal);
+      const target = host;
+      const { kind } = message.signal;
+      const present = () => target.present(requestId, message.session, message.signal);
+      if (kind === 'progress' || kind === 'tick' || kind === 'background' ||
+          (message.signal.kind === 'transition' && message.signal.playId < 0)) await present();
+      else await target.runBattleControl(requestId, message.battleEpoch, kind, present);
       return;
     }
     if (type === 'dispose') {
+      dueWake?.close();
+      dueWake = undefined;
       if (host) {
         await host.dispose(requestId);
         host = null;
@@ -98,7 +159,8 @@ async function handle(message: UiClientRequest): Promise<void> {
 }
 
 scope.onmessage = (event) => {
-  serial = serial.then(() => handle(event.data as UiClientRequest)).catch((error) => {
-    scope.postMessage(errorMessage(error));
-  });
+  const message = event.data as UiClientRequest;
+  if (message?.type === 'return-world-packet') {
+    if (message.protocol === UI_PROTOCOL) host?.returnWorldPacket(message.session, message.leaseId, message.packet);
+  } else enqueue(() => handle(message));
 };

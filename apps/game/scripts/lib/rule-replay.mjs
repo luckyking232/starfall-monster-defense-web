@@ -28,7 +28,9 @@ const find = (node, ...names) => names.reduce((parent, name) => {
 export async function replayRules({
   createHost, publicDir, stage, lastFrame = stage === 1 ? 4181 : stage === 18 ? 1550 : 780,
   seed, watch = stage === 1 ? 'settlement' : 'frame', stepBudget, extraRandomFrame, writeRecord, observeEvent,
+  compactWorldPackets = false, decodeWorldPacket, semanticDamage = false, workerBattleClock = false, matchWorkerCadence = false,
 }) {
+  if (compactWorldPackets && typeof decodeWorldPacket !== 'function') throw new Error('Replay requires the candidate world packet decoder');
   const dir = mkdtempSync(path.join(tmpdir(), 'starfall-rule-replay-'));
   const records = [], inputs = {}, choices = [];
   const controls = stage === 21 ? endlessControls : [];
@@ -37,10 +39,13 @@ export async function replayRules({
   const summary = {
     frames: 0, fixedCallbacks: 0, peakAliveMonsters: 0, tierFrames: {}, events: {}, usedSkills: {}, choices, settlement: null,
     attackSpeedChanges: 0, freezeFrames: 0, unitTimeStopFrames: 0,
+    compactWorldPackets: 0, semanticDamagePlaybacks: 0, workerClockBatches: 0, workerClockReceipts: [],
   };
   const attackSpeeds = new Map();
   let gameSpeed = stage === 'stress' ? 2 : 1, nextControl = 0;
   let engine, drain, host, previousFrame = 0, requestId = 0, seedCalls = 0;
+  let monotonicNow = 0, battleEpoch = 0;
+  const maxWorkerBatchMs = 2 * 1000 / 30;
   function save(record, raw = JSON.stringify(record)) {
     if (writeRecord) writeRecord(raw);
     else records.push(record);
@@ -76,11 +81,26 @@ export async function replayRules({
   }
   function collect(message) {
     messages.push(message);
-    if (message.type === 'event') observeEvent?.(message.event);
+    if (message.type === 'event') {
+      if (message.event.name === 'start-battle') battleEpoch = message.event.battleEpoch ?? battleEpoch;
+      if (message.event.name === 'rule-control') {
+        const { at: _at, name: _name, ...receipt } = message.event;
+        summary.workerClockReceipts.push({ ...receipt, workerWallMs: monotonicNow });
+      }
+      observeEvent?.(message.event);
+    }
+    if (message.type === 'world-packet') {
+      const state = decodeWorldPacket(message.packet);
+      summary.compactWorldPackets++;
+      observeEvent?.({ name: 'world', state });
+    }
     if (message.type === 'open') windows.set(message.window, message);
     if (message.type === 'close') windows.delete(message.window);
     if (message.type === 'ops') for (const op of message.ops) {
-      if (op.op === 'transition-play') transitions.set(op.name, op.playId);
+      if (op.op === 'transition-play') {
+        transitions.set(op.name, op.playId);
+        if (op.playId < 0) summary.semanticDamagePlaybacks++;
+      }
       if (op.op === 'list-items') lists.set(op.id, op.items);
       if (op.op === 'list-clear') lists.set(op.id, []);
       if (op.op === 'list-add') {
@@ -98,7 +118,7 @@ export async function replayRules({
     for (const message of messages) {
       if (message.type === 'error') throw new Error(message.message);
       if (message.type === 'event' && ['start-battle', 'settlement', 'clear-earned', 'stress-loadout'].includes(message.event.name)) {
-        const event = message.event;
+        const { battleEpoch: _epoch, ...event } = message.event;
         if (event.name === 'settlement') summary.settlement = event;
         if (event.name === 'stress-loadout') {
           const { cards, upgrades } = event.report;
@@ -112,15 +132,37 @@ export async function replayRules({
   async function act(method, value, input) {
     messages.length = 0;
     if (input) save({ frame: previousFrame, kind: 'input', ...input });
-    await host[method](++requestId, host.session, value);
+    const id = ++requestId;
+    const execute = () => host[method](id, host.session, value);
+    if (workerBattleClock) await host.runBattleControl(id, battleEpoch, method === 'click' ? 'click' : value.kind, execute);
+    else await execute();
     flush();
   }
   const click = (node, action, data) => act('click', node.id, { action, ...data });
   const present = (signal, action) => act('present', signal, action && { action });
-  async function tick(ms, action) {
+  async function mainTick(ms, action) {
     await present({ kind: 'tick', ms, stepBudget }, action);
     while (messages.some(message => message.type === 'settled' && message.moreSteps)) {
       await present({ kind: 'tick', ms: 0, stepBudget, resume: true });
+    }
+  }
+  async function tick(ms, action) {
+    if (!matchWorkerCadence && !workerBattleClock) return mainTick(ms, action);
+    if (action) save({ frame: previousFrame, kind: 'input', action });
+    for (let remaining = ms; remaining > 0.000001;) {
+      const slice = Math.min(remaining, maxWorkerBatchMs);
+      remaining -= slice;
+      if (!workerBattleClock) await mainTick(slice);
+      else {
+        monotonicNow += slice;
+        do {
+          messages.length = 0;
+          summary.workerClockBatches++;
+          const pending = await host.advanceBattle();
+          flush();
+          if (!pending) break;
+        } while (true);
+      }
     }
   }
   function lastTransition(name) {
@@ -173,6 +215,7 @@ export async function replayRules({
     if (seed !== undefined) io.randomSeed = () => { seedCalls += 1; return seed; };
     host = createHost({
       postMessage: collect, runtimeBase: 'https://starfall-rule-replay.invalid/', gameplay: true, io,
+      compactWorldPackets, semanticDamage, workerBattleClock, ...(workerBattleClock && { monotonicNow: () => monotonicNow }),
       activityStartStamp, serverNowStamp, clearedStageIds: stage === 'stress' ? [] :
         Array.from({ length: stage - 1 }, (_, index) => stageId(index + 1)),
     });
@@ -197,6 +240,7 @@ export async function replayRules({
     await finishTransition(lastTransition('in1'), 'loading-in');
     const hud = open('MiniGameBattleUIWindow');
     await present({ kind: 'shown', rootId: hud.rootId }, 'hud-shown');
+    if (workerBattleClock) await present({ kind: 'presentation-ready' });
     await finishTransition(lastTransition('out1'), 'loading-out');
     const intro = lastTransition('in');
     await finishTransition(intro, 'intro-sign', 'Sign');
@@ -212,6 +256,7 @@ export async function replayRules({
         const card = lists.get(list.id)?.[choiceIndex];
         if (!card) throw new Error(`missing choice index ${choiceIndex} at frame ${previousFrame}`);
         choices.push(previousFrame);
+        if (workerBattleClock) await present({ kind: 'shown', rootId: choice.rootId });
         await tick(701, 'reveal-choice');
         await click(card, 'select-card', { index: choiceIndex });
         await click(find(choice.tree, 'Main', 'Time', 'SureBtn'), 'confirm-card');
@@ -230,6 +275,9 @@ export async function replayRules({
     if (summary.frames !== lastFrame || (watch === 'settlement' && !summary.settlement)) {
       throw new Error(`stage ${stage} stopped at ${summary.frames} of ${lastFrame}: ${JSON.stringify(summary.settlement)}`);
     }
+    if (compactWorldPackets && !summary.compactWorldPackets) throw new Error('Candidate sent no compact world packets');
+    if (semanticDamage && !summary.semanticDamagePlaybacks) throw new Error('Candidate emitted no semantic damage playback');
+    if (workerBattleClock && !summary.workerClockBatches) throw new Error('Candidate performed no autonomous Worker rule batches');
     if (stage === 1 && watch === 'settlement' &&
         (summary.settlement?.kills !== 205 || summary.settlement?.win !== true ||
         JSON.stringify(choices) !== JSON.stringify(stage1PickFrames))) {

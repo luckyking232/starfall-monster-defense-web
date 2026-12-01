@@ -1,6 +1,9 @@
 import { UI_PRELUDE_LUA } from './prelude';
 import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from './battle-hurt-display-optimization';
 import { decodeBattleSnapshot } from './battle-snapshot';
+import { BATTLE_PACKET_LUA, copyRawBattlePacket, takeBattlePacket } from './battle-packet';
+import { BattlePacketPool } from './battle-packet-pool';
+import { readBattleVisualEvents } from './battle-visual-history';
 import { BATTLE_BASE, BATTLE_COMBAT, BATTLE_PLATFORM } from './battle';
 import { STRESS_ARENA_LUA } from './stress-arena';
 import { BATTLE_PROJECTILE_OPTIMIZATION } from './battle-projectile-optimization';
@@ -10,9 +13,12 @@ import { STRESS_LOADOUT_LUA } from './stress-loadout';
 import { UI_TIMERS_LUA } from './timers';
 import { STAGES } from '../../src/content/stages';
 import { STRESS_STAGE } from '../../src/content/stress-stage';
+import { WorkerBattleClock, type BattlePublishMode, type BattlePublishSteps } from '../../src/platform/foreground-clock';
 import { readNativeModelMetadata } from './native-model-metadata';
+import { RuleTelemetry } from './rule-telemetry';
 import {
   UI_PROTOCOL,
+  type UiBattleControl,
   type UiEvent,
   type UiHostMessage,
   type UiOp,
@@ -37,7 +43,7 @@ export interface UiHostIo {
 }
 
 export interface OriginalUiHostOptions {
-  postMessage(message: UiHostMessage): void;
+  postMessage(message: UiHostMessage, transfer?: Transferable[]): void;
   runtimeBase: string;
   // 秒级时间戳，必须由调用方传入；宿主不编造产品排期或平台时间。
   activityStartStamp: number;
@@ -46,6 +52,14 @@ export interface OriginalUiHostOptions {
   assistedStageIds?: readonly number[];
   allUnlocked?: boolean;
   gameplay?: boolean;
+  ruleTelemetry?: boolean;
+  workerBattleClock?: boolean;
+  publishSteps?: BattlePublishSteps;
+  publishMode?: BattlePublishMode;
+  semanticDamage?: boolean;
+  compactWorldPackets?: boolean;
+  worldPacketPool?: boolean;
+  monotonicNow?: () => number;
   io?: UiHostIo;
 }
 
@@ -54,6 +68,10 @@ export interface OriginalUiHost {
   init(requestId: number): Promise<void>;
   click(requestId: number, session: string, componentId: number): Promise<void>;
   present(requestId: number, session: string, signal: UiPresentationRequest['signal']): Promise<void>;
+  battleTickDelay(): number | null;
+  advanceBattle(): Promise<boolean>;
+  returnWorldPacket(requestSession: string, leaseId: number, packet: ArrayBuffer): boolean;
+  runBattleControl(requestId: number, battleEpoch: number | undefined, control: UiBattleControl, run: () => Promise<void>): Promise<void>;
   dispose(requestId?: number): Promise<void>;
 }
 
@@ -64,6 +82,12 @@ export function fail(code: string, message: string): never {
 }
 
 const UI_MANIFEST_PATH = 'assets/runtime/ui/manifest.json';
+const WORKER_BATCH_MS = 1000 / 60;
+const HURT_POPUPS = {
+  NOR_HURT: 'NormalHitNumberTips',
+  CRI_HURT: 'CritHitNumberTips',
+  NOR_TREATMENT: 'GreenHpNumberTips',
+} as const;
 const RUNTIME_MANIFEST_PATH = 'assets/runtime/manifest.json';
 const FGUI_PACKAGE_PATHS = [
   'assets/fgui/ActivityDungeon1017.json',
@@ -332,8 +356,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let entryPoint = '';
   let modelMetadata = '{}';
   let effectLifetimes = '{}';
+  let trailModels = '{}';
   let tickBattle: ((ms: number) => string) | undefined;
-  let tickSlice: ((ms: number, stepBudget: number, resume: boolean, timeScale?: number) => string) | undefined;
+  let tickSlice: ((ms: number, stepBudget: number, resume: boolean, timeScale?: number, uiMs?: number, uiScale?: number) => string) | undefined;
+  let battleFrame: (() => number) | undefined;
   const preferences = new Map<string, number>();
   let nextSound = 0;
   let activeStage: number | null = null;
@@ -342,13 +368,65 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let battleFinished = false;
   let battleUsedDebug = false;
   let advanceChooserAfterBattle = false;
-
+  const ruleTelemetry = options.ruleTelemetry ? new RuleTelemetry(postEvent) : undefined;
+  const publishSteps = options.publishSteps ?? (options.publishMode === 'pose' ? 2 : 4);
+  const publishMode = options.publishMode === 'pose' && options.compactWorldPackets && publishSteps === 2 ? 'pose' : 'full';
+  const workerClock = options.workerBattleClock ? new WorkerBattleClock(publishSteps, publishMode) : undefined;
+  const sequencedWorld = Boolean(workerClock || options.compactWorldPackets);
+  const packetPool = options.compactWorldPackets && options.worldPacketPool ? new BattlePacketPool(8) : undefined;
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  let battleEpoch = 0;
+  let nextBattleTick = 0;
+  let unfinishedBattleTick = false;
+  const hurtStacks = new Map<number, Set<FNode>>();
+  const hurtPlaybacks = new Map<number, { popup: FNode; unit: number }>();
+  let nextHurtPlayback = 0;
+  let lastControlBoundary: { at: number; step: number } | undefined;
+  let hidden = false;
+  let eventSequence = 0;
+  let visualSequence = 0;
 
   function post(message: UiHostMessage): void {
-    options.postMessage(message);
+    if (ruleTelemetry || options.compactWorldPackets) ++eventSequence;
+    if (sequencedWorld && (message.type === 'ops' || message.type === 'open' || message.type === 'close')) {
+      options.postMessage({ ...message, battleEpoch });
+    } else options.postMessage(message);
   }
   function postEvent(event: UiEvent): void {
     post({ protocol: UI_PROTOCOL, session, type: 'event', event });
+  }
+  function publication(publicationKind: BattlePublishMode = 'full') {
+    return { ...(workerClock && { publishSteps: workerClock.publishSteps, publishMode: workerClock.publishMode, publicationKind }),
+      ...(ruleTelemetry && { publishedAt: performance.timeOrigin + performance.now() }) };
+  }
+  function publishWorld(raw: string): void {
+    ruleTelemetry?.flush();
+    if (raw === 'packed' || raw === 'packed-pose') {
+      const loan = packetPool ? copyRawBattlePacket(lua!.global, source => packetPool.copy(source)) : undefined;
+      const packet = loan?.packet ?? takeBattlePacket(lua!.global);
+      options.postMessage({ protocol: UI_PROTOCOL, session, type: 'world-packet', packet,
+        battleEpoch, eventSequence: ++eventSequence, visualSequence,
+        ...(loan?.leaseId !== undefined && { leaseId: loan.leaseId, packetBytes: loan.bytes }),
+        ...publication(raw === 'packed-pose' ? 'pose' : 'full'),
+        stateAt: ruleTelemetry?.stateAt ?? performance.timeOrigin + monotonicNow() }, [packet]);
+      return;
+    }
+    const state = raw === '' ? null : decodeBattleSnapshot(raw);
+    if (state) postEvent({ name: 'world', state, ...publication(), ...(workerClock && { battleEpoch }), ...(ruleTelemetry && {
+      battleEpoch: ruleTelemetry.battleEpoch, stateAt: ruleTelemetry.stateAt, eventSequence: eventSequence + 1,
+    }) });
+  }
+  function closeBattleClock(): void {
+    workerClock?.start(monotonicNow());
+    unfinishedBattleTick = false;
+    ruleTelemetry?.close();
+    postEvent({ name: 'battle-close', ...(sequencedWorld && { battleEpoch }) });
+  }
+  function clockBoundary(now: number, step: number): void {
+    lastControlBoundary = { at: performance.timeOrigin + now, step };
+  }
+  async function pauseForBackground(): Promise<void> {
+    await lua!.doString("if MiniGameBattleMgr.isBattleStart and not MiniGameBattleControl.isPause and not MiniGameBattleControl.isOver then require('MiniGameBattleUIWindow').ClickPauseBtn() end");
   }
   function pushOp(op: UiOp): void {
     if (op.op === 'set') {
@@ -505,6 +583,59 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     return out;
   }
 
+  function showHurtNumber(kind: unknown, value: unknown, x: unknown, y: unknown, unit: unknown): boolean {
+    if (typeof kind !== 'string' || !Object.hasOwn(HURT_POPUPS, kind) || typeof unit !== 'number') return false;
+    const hud = windows.get('MiniGameBattleUIWindow');
+    if (hud?.state !== 'open' || hud.rootId === null) return false;
+    const parent = node(hud.rootId);
+    const pkg = packagesByName.get('ActivityDungeon1017Battle')!;
+    const component = pkg.componentIndex[HURT_POPUPS[kind as keyof typeof HURT_POPUPS]]!;
+    const popup = buildComponent(pkg.package.id, component, hud.key, null, parent.id);
+    const number = node(popup.children[0]!);
+    const text = number.children.map(node).find(child => child.name === 'NumberTxt');
+    if (text) text.text = String(value);
+    parent.children.push(popup.id);
+    pushOp({ op: 'child-add', id: parent.id, item: serializeNode(popup) });
+
+    const stack = hurtStacks.get(unit) ?? new Set<FNode>();
+    stack.add(popup);
+    hurtStacks.set(unit, stack);
+    for (const item of stack) {
+      item.y -= item.height / 2;
+      pushOp({ op: 'set', id: item.id, key: 'y', value: item.y });
+    }
+    popup.x = requireNumber(x, 'hurt x');
+    popup.y = requireNumber(y, 'hurt y');
+    pushOp({ op: 'set', id: popup.id, key: 'x', value: popup.x });
+    pushOp({ op: 'set', id: popup.id, key: 'y', value: popup.y });
+    if (popup.transitions?.some(transition => (transition as {name: string}).name === 'in')) {
+      const playId = --nextHurtPlayback;
+      hurtPlaybacks.set(playId, { popup, unit });
+      pushOp({ op: 'transition-play', id: popup.id, name: 'in', playId, labels: [], scaled: true });
+    }
+    return true;
+  }
+
+  function finishHurtNumber(playId: number): void {
+    const playback = hurtPlaybacks.get(playId);
+    if (!playback) return;
+    hurtPlaybacks.delete(playId);
+    const { popup, unit } = playback;
+    const stack = hurtStacks.get(unit)!;
+    stack.delete(popup);
+    if (stack.size === 0) hurtStacks.delete(unit);
+    const parent = node(popup.parent!);
+    parent.children.splice(parent.children.indexOf(popup.id), 1);
+    pushOp({ op: 'child-remove', id: popup.id });
+    // Semantic popups allocate only host nodes. Their animation, timers and
+    // proxy tables have no Lua owners.
+    function remove(record: FNode): void {
+      for (const child of record.children) remove(node(child));
+      nodes.delete(record.id);
+    }
+    remove(popup);
+  }
+
   function parseItemUrl(url: string): { packageId: string; itemId: string } {
     if (!url.startsWith('ui://')) fail('fgui-url', `unsupported url: ${url}`);
     const rest = url.slice('ui://'.length);
@@ -554,6 +685,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
 
   async function releaseWindowTree(record: WindowRecord): Promise<void> {
     if (record.rootId === null) return;
+    if (record.key === 'MiniGameBattleUIWindow') {
+      hurtStacks.clear();
+      hurtPlaybacks.clear();
+    }
     // The renderer can still post gestures from the window the worker just closed.
     const retiredClicks = activeStress && STRESS_CLICK_WINDOWS.includes(record.key) ? new Set<number>() : undefined;
     const removed = removeNodeTrees([record.rootId], retiredClicks);
@@ -612,6 +747,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       record.rootId = root.id;
       record.state = 'open';
       post({ protocol: UI_PROTOCOL, session, type: 'open', window: record.key, rootId: root.id, tree: serializeNode(root) });
+      if (record.key === 'MiniGameSkillChoiceWindow') workerClock?.setWindowPending(monotonicNow(), true);
       currentWindow = record;
       try {
         await dispatch('setview', task.token, root.id);
@@ -629,16 +765,17 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         await releaseWindowTree(task.record);
         flushOps();
         post({ protocol: UI_PROTOCOL, session, type: 'close', window: task.record.key });
+        if (task.record.key === 'MiniGameSkillChoiceWindow') workerClock?.setWindowPending(monotonicNow(), false);
         if (activeStress && task.record.key === 'MiniGameBattleUIWindow') {
           activeStage = null;
           activeStress = false;
-          postEvent({ name: 'battle-close' });
+          closeBattleClock();
         } else if (task.record.key === 'MiniGameBattleEndWindow') {
           activeStage = null;
           if (advanceChooserAfterBattle && windows.get(STAGE_CHOOSER)?.state === 'open') {
             await lua!.doString(`require(${JSON.stringify(STAGE_CHOOSER)}).UpdateInfo()`);
           }
-          postEvent({ name: 'battle-close' });
+          closeBattleClock();
         } else if (options.gameplay && task.record.key === entryPoint &&
                    ![...windows.values()].some((window) => window.state !== 'closed')) {
           // In the standalone page there is no enclosing activity UI to uncover.
@@ -699,11 +836,12 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     return value;
   }
 
-  function hostCall(op: string, a?: unknown, b?: unknown, c?: unknown, d?: unknown): unknown {
+  function hostCall(op: string, a?: unknown, b?: unknown, c?: unknown, d?: unknown, e?: unknown): unknown {
     if (disposed) fail('disposed', 'host is disposed');
     switch (op) {
       case 'native.models': return modelMetadata;
       case 'native.effectLifetimes': return effectLifetimes;
+      case 'native.trailModels': return trailModels;
       case 'battle.stressLoadout':
         if (activeStress) postEvent({ name: 'stress-loadout', report: JSON.parse(String(a)) as UiStressLoadoutReport });
         return 0;
@@ -733,9 +871,37 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       }
       case 'progress.cleared': return completed(requireNumber(a, 'stageId'));
       case 'audio.speed': postEvent({ name: 'audio-speed', speed: Number(a) }); return 0;
-      case 'battle.clock':
-        postEvent({ name: 'battle-clock', timeScale: requireNumber(a, 'timeScale'), at: performance.timeOrigin + performance.now() });
+      case 'battle.clock': {
+        const timeScale = requireNumber(a, 'timeScale');
+        const now = monotonicNow();
+        const at = performance.timeOrigin + now;
+        postEvent({ name: 'battle-clock', timeScale, at });
+        if (ruleTelemetry) ruleTelemetry.nativeScale(at, timeScale, requireNumber(b, 'frame'));
+        if (workerClock) {
+          workerClock.setNativeScale(now, timeScale);
+          clockBoundary(now, requireNumber(b, 'frame'));
+        }
         return 0;
+      }
+      case 'battle.ruleReady': {
+        const frame = requireNumber(b, 'frame');
+        ruleTelemetry?.nativeReady(a === true, frame);
+        if (workerClock) {
+          const now = monotonicNow();
+          workerClock.setNativeReady(now, a === true);
+          clockBoundary(now, frame);
+        }
+        return 0;
+      }
+      case 'battle.ruleStep':
+        ruleTelemetry?.completed(requireNumber(a, 'frame'));
+        return 0;
+      case 'battle.visualHistory': {
+        const events = readBattleVisualEvents(String(a));
+        visualSequence = events.at(-1)?.sequence ?? visualSequence;
+        postEvent({ name:'visual-history', battleEpoch, events });
+        return 0;
+      }
       case 'audio.play': {
         const id = ++nextSound;
         postEvent({ name:'audio-play', id, kind: a === 'bgm' ? 'bgm' : 'sfx', path: String(b),
@@ -839,6 +1005,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       case 'battle.hurt.shiftStack':
         shiftHurtNumberStack(String(a), node, pushOp);
         return 0;
+      case 'battle.hurt.show':
+        return options.semanticDamage === true && showHurtNumber(a, b, c, d, e);
       case 'transition.scaled': {
         const op = bufferedTransition(opsBuffer, Number(a));
         if(op?.op==='transition-play') op.scaled=b===true;
@@ -1119,11 +1287,19 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         battleFinished = false;
         battleUsedDebug = false;
         advanceChooserAfterBattle = false;
-        postEvent(activeStress ? { name: 'start-battle', stageId, stress: true } : { name: 'start-battle', stageId });
+        if (sequencedWorld) ++battleEpoch;
+        visualSequence = 0;
+        if (workerClock) {
+          nextBattleTick = monotonicNow();
+          unfinishedBattleTick = false;
+          workerClock.start(nextBattleTick);
+        }
+        ruleTelemetry?.start(activeStress);
+        postEvent({ name: 'start-battle', stageId, ...(activeStress && { stress: true }), ...(sequencedWorld && { battleEpoch }) });
         return 0;
       }
       case 'battle.close': {
-        postEvent({ name: 'battle-close' });
+        closeBattleClock();
         return 0;
       }
       case 'module-group': {
@@ -1187,7 +1363,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         const bytes = await loadVerified(`assets/runtime/ui/${file}`, entry.payloadSha256 ?? entry.sha256);
         const module = name.replace(/\.lua$/, '');
         const source = decoder.decode(bytes);
-        const adapted = options.gameplay && module === 'MiniGameBattleHurtNum' ? adaptHurtNumberDisplay(source) : source;
+        const adapted = options.gameplay && module === 'MiniGameBattleHurtNum' ? adaptHurtNumberDisplay(source, options.semanticDamage) : source;
         sources.set(module, options.allUnlocked && module === STAGE_CHOOSER ? allowStagePractice(source) : adapted);
       }),
     );
@@ -1228,6 +1404,15 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       }));
       const effects = await loadJson('assets/effects/manifest.json') as { lifetimes?: Record<string, { seconds: number; loop: boolean }> };
       effectLifetimes = JSON.stringify(effects.lifetimes ?? {});
+      if (options.compactWorldPackets) {
+        const catalog = await loadJson('assets/effects/mesh-effects.json') as {
+          prefabs: Record<string, { particle?: { world?: boolean }; trailMesh?: string }[]>;
+          cameras: Record<string, unknown>;
+        };
+        trailModels = JSON.stringify(Object.fromEntries(Object.entries(catalog.prefabs).filter(([path, layers]) =>
+          !(path in catalog.cameras) && layers.some(layer => layer.particle?.world || layer.trailMesh))
+          .map(([path]) => [path, true])));
+      }
       if (runtimeManifest.nativeModels) {
         const { file, sha256 } = runtimeManifest.nativeModels;
         beginBatch(48,60,1,'正在读取角色与场景');
@@ -1258,7 +1443,11 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         else await engine.doString(script);
       }
       await engine.doString(UI_TIMERS_LUA);
-      await engine.doString(BATTLE_PLATFORM);
+      engine.global.set('__WebRuleTelemetry', options.ruleTelemetry === true);
+      engine.global.set('__WebWorkerBattleClock', options.workerBattleClock === true);
+      if (workerClock?.publishMode === 'pose') engine.global.set('__WebPublishIntermediatePose', true);
+      if (options.compactWorldPackets) engine.global.set('__WebCompactWorld', true);
+      await engine.doString(options.compactWorldPackets ? BATTLE_PACKET_LUA + BATTLE_PLATFORM : BATTLE_PLATFORM);
       await engine.doString(BATTLE_PROJECTILE_OPTIMIZATION);
       await engine.doString(BATTLE_UNIT_OPTIMIZATION);
       await engine.doString(BATTLE_UNIT_HP_LISTENERS);
@@ -1267,6 +1456,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       await engine.doString("__UiSetTimerContext(function() return __HostCall('window.current') end, function(owner,callback,...) local prev=__HostCall('window.enter',owner); if prev~=nil then callback(...); __HostCall('window.enter',prev) end end)");
       tickBattle = engine.global.get('__WebBattleTick') as (ms: number) => string;
       tickSlice = engine.global.get('__WebBattleSlice') as NonNullable<typeof tickSlice>;
+      if (workerClock) battleFrame = engine.global.get('__WebBattleFrame') as NonNullable<typeof battleFrame>;
     }
     const bind = lua.global.get('__HostBindActivity');
     if (typeof bind !== 'function') fail('host-prelude', '__HostBindActivity missing');
@@ -1279,6 +1469,42 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
 
   return {
     session,
+
+    returnWorldPacket(requestSession, leaseId, packet): boolean {
+      return !disposed && requestSession === session && packetPool?.release(leaseId, packet) === true;
+    },
+
+    battleTickDelay(): number | null {
+      if (!workerClock?.canTick || activeStage === null || disposed) return null;
+      if (unfinishedBattleTick || workerClock.hasCombatBacklog) return 0;
+      return Math.max(0, nextBattleTick - monotonicNow());
+    },
+
+    async advanceBattle(): Promise<boolean> {
+      if (!workerClock?.canTick || activeStage === null || disposed) return false;
+      const resume = unfinishedBattleTick;
+      const now = monotonicNow();
+      const batch = resume ? undefined : workerClock.take(now);
+      if (!resume) nextBattleTick = now + WORKER_BATCH_MS;
+      const raw = tickSlice!(batch?.milliseconds ?? 0, 2, resume, batch?.timeScale,
+        batch?.uiMilliseconds, batch?.uiScale);
+      unfinishedBattleTick = raw === '' || raw === 'packed-pose';
+      publishWorld(raw);
+      await drain();
+      return unfinishedBattleTick || workerClock.hasCombatBacklog;
+    },
+
+    async runBattleControl(requestId, incomingEpoch, control, run): Promise<void> {
+      if (!workerClock) return run();
+      const applied = incomingEpoch === battleEpoch;
+      const priorBoundary = lastControlBoundary;
+      if (applied) await run();
+      else post({ protocol: UI_PROTOCOL, session, type: 'settled', requestId });
+      const boundary = lastControlBoundary !== priorBoundary ? lastControlBoundary : undefined;
+      postEvent({ name: 'rule-control', battleEpoch: applied ? battleEpoch : incomingEpoch ?? 0,
+        inputSequence: requestId, control, applied, timeScale: applied ? workerClock.effectiveScale : 0,
+        at: boundary?.at ?? performance.timeOrigin + monotonicNow(), step: boundary?.step ?? (applied ? battleFrame?.() ?? 0 : 0) });
+    },
 
     async init(requestId: number): Promise<void> {
       if (disposed) fail('disposed', 'host is disposed');
@@ -1381,6 +1607,23 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         post({ protocol: UI_PROTOCOL, session, type: 'settled', requestId });
         return;
       }
+      if (signal.kind === 'presentation-ready' || signal.kind === 'environment') {
+        if (workerClock) {
+          const now = monotonicNow();
+          if (signal.kind === 'presentation-ready') {
+            workerClock.setPresentationReady(now);
+          } else {
+            const wasHidden = hidden;
+            hidden = signal.hidden === true;
+            workerClock.setEnvironment(now, hidden, signal.settings === true);
+            if (!wasHidden && hidden && activeStage !== null && lua) await pauseForBackground();
+          }
+          clockBoundary(now, battleFrame?.() ?? 0);
+          await drain();
+        }
+        post({ protocol: UI_PROTOCOL, session, type: 'settled', requestId });
+        return;
+      }
       if (signal.kind === 'debug-level') {
         const result = activeStress ? '压测关已预设完整技能，无法升级' : options.gameplay && activeStage !== null && lua && await lua.doString(`
           local d = MiniGameBattleData
@@ -1403,9 +1646,9 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       }
       if (signal.kind === 'tick' || signal.kind === 'background') {
         let moreSteps = false;
-        if (tickBattle && activeStage !== null && lua) {
+        if (!workerClock && tickBattle && activeStage !== null && lua) {
           if (signal.kind === 'background') {
-            await lua.doString("if MiniGameBattleMgr.isBattleStart and not MiniGameBattleControl.isPause and not MiniGameBattleControl.isOver then require('MiniGameBattleUIWindow').ClickPauseBtn() end");
+            await pauseForBackground();
           } else {
             if (!Number.isFinite(signal.ms) || signal.ms < 0 || signal.ms > 1000) fail('bad-clock', String(signal.ms));
             if (signal.stepBudget !== undefined) {
@@ -1415,16 +1658,20 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
               }
               const raw = tickSlice!(signal.ms, signal.stepBudget, signal.resume === true, signal.timeScale);
               moreSteps = raw === '';
-              const state = moreSteps ? null : decodeBattleSnapshot(raw);
-              if (state) postEvent({ name: 'world', state });
+              publishWorld(raw);
             } else {
-              const state = decodeBattleSnapshot(tickBattle(signal.ms));
-              if (state) postEvent({ name: 'world', state });
+              publishWorld(tickBattle(signal.ms));
             }
           }
           await drain();
         }
         post({ protocol: UI_PROTOCOL, session, type: 'settled', requestId, ...(moreSteps ? {moreSteps:true} : {}) });
+        return;
+      }
+      if (signal.kind === 'transition' && signal.playId < 0 && options.semanticDamage) {
+        if (signal.label === undefined) finishHurtNumber(signal.playId);
+        flushOps();
+        post({ protocol: UI_PROTOCOL, session, type: 'settled', requestId });
         return;
       }
       const animation = signal.kind === 'transition' ? animations.get(signal.playId) : undefined;
@@ -1436,6 +1683,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
           if (signal.kind === 'shown' && record.rootId === signal.rootId && !shown.has(signal.rootId)) {
             shown.add(signal.rootId);
             await dispatch('window.shown', record.key);
+            if (record.key === 'MiniGameSkillChoiceWindow') workerClock?.setWindowPending(monotonicNow(), false);
           } else if (signal.kind === 'transition' && animation) {
             if (signal.label === undefined) animations.delete(signal.playId);
             if (signal.label === undefined || animation.labels.delete(signal.label)) {
@@ -1456,7 +1704,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         return;
       }
       disposed = true;
+      ruleTelemetry?.close();
       tasks.length = 0;
+      hurtStacks.clear();
+      hurtPlaybacks.clear();
       nodes.clear();
       windows.clear();
       if (lua) {

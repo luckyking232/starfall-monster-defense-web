@@ -9,6 +9,8 @@ import {
 } from './package';
 import { FguiTransitionPlayback, type FguiTransitionCallbacks } from './transition';
 import { paintUbbColors, parseUbbColors, wrapFguiText } from './ubb';
+import { DamageNumberBlitter } from './damage-number-blitter';
+import { damageNumberAtlas } from './damage-number-font';
 
 export interface FguiNode {
   path: string;
@@ -61,6 +63,11 @@ interface PointerPress {
   dragged: boolean;
 }
 
+interface FguiRenderOptions {
+  damageBatch?: boolean;
+  renderer?: 'canvas' | 'webgl';
+}
+
 const DAMAGE_NUMBERS = new Set(['NormalHitNumberTips', 'CritHitNumberTips', 'GreenHpNumberTips']);
 const DAMAGE_NUMBER_POOL_LIMIT = 96;
 
@@ -107,6 +114,8 @@ export class FguiRuntime {
   private readonly componentIds = new Map<number, { view: string; node: FguiNode }>();
   private readonly transitions = new Map<FguiNode, Map<string, FguiTransitionPlayback<FguiNode>>>();
   private readonly damageNumbers = new Map<string, FguiNode[]>();
+  private readonly damageFrames = new WeakMap<FguiBitmapFont, Map<string, Phaser.Textures.Frame>>();
+  private readonly damageBatch: boolean;
   private readonly presses = new Map<number, PointerPress>();
   private readonly transitionBeganAt = new WeakMap<FguiTransitionPlayback<FguiNode>, number>();
   private readonly atlasLoads = new Map<string, Promise<void>>();
@@ -126,13 +135,21 @@ export class FguiRuntime {
     private readonly transparent = false,
     private readonly atlasProgress?: (fraction: number) => void,
     private readonly lazyAssets = false,
-  ) {}
+    private readonly renderOptions: FguiRenderOptions = {},
+  ) {
+    this.damageBatch = renderOptions.damageBatch ?? (new URLSearchParams(location.search).get('damageBatch') === '1');
+  }
 
   get views(): ReadonlyMap<string, { root: FguiNode }> {
     return this.windowViews;
   }
 
   get renderFps(): number { return this.game?.loop.actualFps ?? 0; }
+
+  confirmSemanticDamage(): void {
+    const canvas = this.game?.canvas;
+    if (canvas && canvas.dataset['damageSemantic'] !== '1') canvas.dataset['damageSemantic'] = '1';
+  }
 
   get topWindow(): string | undefined {
     let top: string | undefined;
@@ -528,6 +545,8 @@ export class FguiRuntime {
           reject(new Error(`FGUI 图集加载失败：${this.failures.join(', ')}`));
           return;
         }
+        this.sys.game.canvas.dataset['damageBatch'] = '0';
+        this.sys.game.canvas.dataset['damageSemantic'] = '0';
         runtime.scene = this;
         this.input.on(Phaser.Input.Events.POINTER_MOVE, (pointer: Phaser.Input.Pointer) => runtime.movePress(pointer));
         for (const event of [Phaser.Input.Events.POINTER_UP, Phaser.Input.Events.POINTER_UP_OUTSIDE]) {
@@ -541,7 +560,8 @@ export class FguiRuntime {
       }
     }
     this.game = new Phaser.Game({
-      type: Phaser.AUTO,
+      type: this.renderOptions.renderer === 'canvas' ? Phaser.CANVAS
+        : this.renderOptions.renderer === 'webgl' ? Phaser.WEBGL : Phaser.AUTO,
       parent: this.parent,
       width: 1334,
       height: 750,
@@ -745,6 +765,8 @@ export class FguiRuntime {
     const { pkg, item } = this.registry!.itemByUrl(format.font);
     const font = item.bitmapFont;
     if (!font) throw new Error(`原位图字体尚未准备：${format.font}`);
+    if (this.damageBatch && node.source.name === 'NumberTxt' &&
+        DAMAGE_NUMBERS.has(node.parent?.parent?.source.name ?? '') && this.createDamageNumber(node, pkg, font)) return;
     const container = this.scene!.add.container(0, 0);
     node.content = container;
     let current: string | undefined;
@@ -754,6 +776,62 @@ export class FguiRuntime {
       this.drawBitmapText(node, container, pkg, font, value);
     } };
     node.bitmapText.draw(node.source.text ?? '');
+  }
+
+  private createDamageNumber(node: FguiNode, pkg: FguiPackage, font: FguiBitmapFont): boolean {
+    let frames = this.damageFrames.get(font);
+    if (!frames) {
+      if (!damageNumberAtlas(pkg, font)) return false;
+      frames = new Map(Object.entries(font.glyphs).map(([digit, glyph]) => {
+        const item = pkg.items[glyph.image]!;
+        return [digit, this.imageFrame(item.sprite!, item.id)];
+      }));
+      this.damageFrames.set(font, frames);
+    }
+    const atlasFrames = frames;
+    const blitter = new DamageNumberBlitter(this.scene!, 0, 0, frames.get('0')!.texture.key);
+    const canvas = this.game!.canvas;
+    if (canvas.dataset['damageBatch'] !== '1') canvas.dataset['damageBatch'] = '1';
+    node.content = blitter;
+    let current: string | undefined;
+    node.bitmapText = { draw: (value) => {
+      if (value === current) return;
+      current = value;
+      const format = node.source.textFormat!;
+      const lines = value.split('\n');
+      const height = lines.length * font.lineHeight + (lines.length - 1) * format.lineSpacing;
+      let top = format.verticalAlign === 'Middle' ? (node.height - height) / 2
+        : format.verticalAlign === 'Bottom' ? node.height - height - 2 : 2;
+      const digits = blitter.children.list as Phaser.GameObjects.Bob[];
+      let index = 0;
+      for (const line of lines) {
+        let width = 0;
+        let count = 0;
+        for (const char of line) {
+          const glyph = font.glyphs[char];
+          if (!glyph) continue;
+          width += glyph.advance;
+          count++;
+        }
+        width += Math.max(0, count - 1) * format.letterSpacing;
+        let left = format.align === 'Center' ? (node.width - width) / 2
+          : format.align === 'Right' ? node.width - width - 2 : 2;
+        for (const char of line) {
+          const glyph = font.glyphs[char];
+          if (!glyph) continue;
+          const frame = atlasFrames.get(char)!;
+          const x = left + glyph.x, y = top + glyph.y;
+          const previous = digits[index++];
+          if (previous) previous.setFrame(frame).setPosition(x, y).setVisible(true);
+          else blitter.create(x, y, frame);
+          left += glyph.advance + format.letterSpacing;
+        }
+        top += font.lineHeight + format.lineSpacing;
+      }
+      for (; index < digits.length; index++) digits[index]!.setVisible(false);
+    } };
+    node.bitmapText.draw(node.source.text ?? '');
+    return true;
   }
 
   private drawBitmapText(

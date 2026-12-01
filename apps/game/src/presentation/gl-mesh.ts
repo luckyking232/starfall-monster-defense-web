@@ -1,4 +1,6 @@
 import { GlContextLost, glFailure } from './gl-context';
+import { batchMeshShader, isMeshInstanceAttribute, maxMeshBatch, maxMeshInstanceFloats, meshBatchEnd, writeMeshInstance,
+  type MeshInstanceAttribute } from './gl-mesh-batch';
 
 type Numbers = ArrayLike<number>;
 type UniformValue = number | Numbers;
@@ -80,12 +82,23 @@ interface ShaderAttribute {
   components: number;
 }
 
-interface MaterialProgram {
+interface DrawProgram {
   program: WebGLProgram;
   attributes: ShaderAttribute[];
   uniforms: ShaderUniform[];
   textures: { uniform: ShaderUniform; texture: WebGLTexture }[];
+}
+
+interface BatchProgram extends DrawProgram {
+  instanceAttributes: number[];
+  instanceFields: MeshInstanceAttribute[];
+  custom1: WebGLUniformLocation | undefined;
+  needsInverse: boolean;
+}
+
+interface MaterialProgram extends DrawProgram {
   material: GlMeshMaterial;
+  batch?: BatchProgram;
 }
 
 const attributeNames = new Set([
@@ -142,7 +155,7 @@ function attributeComponents(gl: WebGLRenderingContext, type: number): number {
   }
 }
 
-function reflectProgram(gl: WebGLRenderingContext, program: WebGLProgram) {
+function reflectProgram(gl: WebGLRenderingContext, program: WebGLProgram, instanced = false) {
   const attributes: ShaderAttribute[] = [];
   const uniforms: ShaderUniform[] = [];
   const attributeCount = Number(gl.getProgramParameter(program, gl.ACTIVE_ATTRIBUTES));
@@ -150,7 +163,7 @@ function reflectProgram(gl: WebGLRenderingContext, program: WebGLProgram) {
     const info = gl.getActiveAttrib(program, i);
     if (!info) throw glFailure(gl, 'Could not read a shader attribute.');
     const components = attributeComponents(gl, info.type);
-    if (!attributeNames.has(info.name) || !components || info.size !== 1) {
+    if ((!attributeNames.has(info.name) && !(instanced && isMeshInstanceAttribute(info.name))) || !components || info.size !== 1) {
       throw new Error(`Unsupported shader attribute ${info.name}.`);
     }
     const location = gl.getAttribLocation(program, info.name);
@@ -169,23 +182,29 @@ function reflectProgram(gl: WebGLRenderingContext, program: WebGLProgram) {
 }
 
 // Frames and effect textures share the same burst of requests when the chooser opens.
-const imageLoads = new Map<string,Promise<HTMLImageElement>>();
-const decodedImages = new Map<string, WeakRef<HTMLImageElement>>();
+export type BattleImage = HTMLImageElement | ImageBitmap;
+const imageLoads = new Map<string,Promise<BattleImage>>();
+const decodedImages = new Map<string, WeakRef<BattleImage>>();
 const imageQueue: (() => void)[] = [];
 const maxImageRequests = 8;
 let activeImageRequests = 0;
 
-async function readBattleImage(url: string): Promise<HTMLImageElement> {
+async function readBattleImage(url: string, bitmap: boolean): Promise<BattleImage> {
   if (activeImageRequests < maxImageRequests) activeImageRequests++;
   else await new Promise<void>(resume => imageQueue.push(resume));
   try {
     let failure: unknown;
     for (const delay of [0,250,1000]) {
       if (delay) await new Promise(resolve => setTimeout(resolve,delay));
-      const image = new Image();
-      image.crossOrigin = 'anonymous';
-      image.src = url;
       try {
+        if (bitmap) {
+          const response = await fetch(url);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return await createImageBitmap(await response.blob(), { premultiplyAlpha: 'none' });
+        }
+        const image = new Image();
+        image.crossOrigin = 'anonymous';
+        image.src = url;
         await image.decode();
         return image;
       } catch (error) {
@@ -200,17 +219,23 @@ async function readBattleImage(url: string): Promise<HTMLImageElement> {
   }
 }
 
-export function loadBattleImage(url: string): Promise<HTMLImageElement> {
-  const decoded = decodedImages.get(url)?.deref();
+export function loadBattleImage(url: string, bitmap = false): Promise<BattleImage> {
+  const key = bitmap ? `bitmap:${url}` : url;
+  const decoded = decodedImages.get(key)?.deref();
   if (decoded) return Promise.resolve(decoded);
-  const cached = imageLoads.get(url);
+  const cached = imageLoads.get(key);
   if (cached) return cached;
-  const pending = readBattleImage(url).then(image => {
-    decodedImages.set(url, new WeakRef(image));
+  const pending = readBattleImage(url, bitmap).then(image => {
+    decodedImages.set(key, new WeakRef(image));
     return image;
-  }).finally(() => imageLoads.delete(url));
-  imageLoads.set(url,pending);
+  }).finally(() => imageLoads.delete(key));
+  imageLoads.set(key,pending);
   return pending;
+}
+
+export function imageSize(image: BattleImage): { width: number; height: number } {
+  if ('naturalWidth' in image) return { width: image.naturalWidth, height: image.naturalHeight };
+  return { width: image.width, height: image.height };
 }
 
 function textureWrap(gl: WebGLRenderingContext, wrap: TextureWrap): number {
@@ -229,7 +254,8 @@ function powerOfTwo(n: number): boolean {
 function uploadTexture(
   gl: WebGLRenderingContext,
   input: GlMeshTexture,
-  image: HTMLImageElement | null,
+  image: BattleImage | null,
+  flipped: ImageBitmap | undefined,
   label: string,
   repackRepeat: boolean,
 ): WebGLTexture {
@@ -241,7 +267,8 @@ function uploadTexture(
     throw new Error(`Unsupported filter for texture ${label}.`);
   }
   if (!solid && !image) throw new Error(`Missing image for texture ${label}.`);
-  const repeatedNpot = !solid && image && !(powerOfTwo(image.naturalWidth) && powerOfTwo(image.naturalHeight)) &&
+  const size = image && imageSize(image);
+  const repeatedNpot = !solid && size && !(powerOfTwo(size.width) && powerOfTwo(size.height)) &&
     (input.wrapU !== 'clamp' || input.wrapV !== 'clamp');
   if (repeatedNpot && !repackRepeat) {
     throw new Error(`WebGL1 texture ${label} must use clamp for non-power-of-two dimensions.`);
@@ -253,14 +280,15 @@ function uploadTexture(
     if (image) {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-      let pixels: HTMLImageElement | HTMLCanvasElement = image;
+      let pixels: TexImageSource = flipped ?? image;
       if (repeatedNpot && !solid) {
         // GLES supports the source wrap for these point-filtered NPOT textures.
         // Repack the upload to sample the same normalized UVs using WebGL 1.
-        const surface = document.createElement('canvas');
-        surface.width = 2 ** Math.ceil(Math.log2(image.naturalWidth));
-        surface.height = 2 ** Math.ceil(Math.log2(image.naturalHeight));
-        const context = surface.getContext('2d');
+        const width = 2 ** Math.ceil(Math.log2(size.width)), height = 2 ** Math.ceil(Math.log2(size.height));
+        const surface = flipped ? new OffscreenCanvas(width, height) : document.createElement('canvas');
+        surface.width = width;
+        surface.height = height;
+        const context = surface.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
         if (!context) throw new Error(`Cannot prepare repeated texture ${label}.`);
         context.imageSmoothingEnabled = input.filter !== 'point';
         context.drawImage(image, 0, 0, surface.width, surface.height);
@@ -346,24 +374,43 @@ function writeUniform(gl: WebGLRenderingContext, info: ShaderUniform, material: 
   }
 }
 
-/** Dedicated transparent WebGL1 renderer for static triangle meshes, in caller-supplied draw order. */
+type MeshInstancing = Pick<ANGLE_instanced_arrays,'vertexAttribDivisorANGLE'|'drawArraysInstancedANGLE'|'drawElementsInstancedANGLE'>;
+
+/** Draw original mesh shaders on a transparent surface in caller-supplied order. */
 export class GlMeshRenderer {
   readonly gl: WebGLRenderingContext;
+  readonly api: 'webgl' | 'webgl2';
+  private readonly instancing: MeshInstancing | null;
+  private batchBuffer: { buffer: WebGLBuffer; values: Float32Array<ArrayBuffer> } | undefined;
+  private usesInstancedMaterials = false;
   private readonly meshes = new Map<GlMesh, MeshBuffers>();
   private readonly materials = new Map<GlMeshMaterialHandle, MaterialProgram>();
   private disposed = false;
   private invalidated = false;
 
-  constructor(canvas: HTMLCanvasElement, private readonly compositeEffects = false) {
-    const gl = canvas.getContext('webgl', {
+  constructor(canvas: HTMLCanvasElement | OffscreenCanvas, private readonly compositeEffects = false, batchEffects = false,
+    private readonly bitmapTextures = false, preferWebGL2 = false) {
+    const attributes = {
       alpha: true, premultipliedAlpha: compositeEffects, preserveDrawingBuffer: true, depth: false,
-    });
-    if (!gl) throw new Error('Could not create a WebGL1 context.');
+    };
+    const modern = preferWebGL2 ? canvas.getContext('webgl2',attributes) as WebGL2RenderingContext | null : null;
+    const gl = modern ?? canvas.getContext('webgl',attributes) as WebGLRenderingContext | null;
+    if (!gl) throw new Error('Could not create a battlefield WebGL context.');
     const setup = gl.getContextAttributes();
     if (!setup?.alpha || !setup.preserveDrawingBuffer) {
-      throw glFailure(gl, 'A transparent WebGL1 drawing buffer with preservation is required.');
+      throw glFailure(gl, 'A transparent WebGL drawing buffer with preservation is required.');
     }
     this.gl = gl;
+    this.api = modern ? 'webgl2' : 'webgl';
+    this.instancing = !batchEffects ? null : modern ? {
+      vertexAttribDivisorANGLE:modern.vertexAttribDivisor.bind(modern),
+      drawElementsInstancedANGLE:modern.drawElementsInstanced.bind(modern),
+      drawArraysInstancedANGLE:modern.drawArraysInstanced.bind(modern),
+    } : gl.getExtension('ANGLE_instanced_arrays');
+  }
+
+  get hasInstancedEffects(): boolean {
+    return this.usesInstancedMaterials;
   }
 
   private assertReady(): void {
@@ -425,8 +472,10 @@ export class GlMeshRenderer {
           || !indices.every((index) => Number.isInteger(index) && index >= 0 && index < vertexCount)) {
           throw new RangeError('Mesh indices must form complete in-range triangles.');
         }
-        const wide = indices.some((index) => index > 65535);
-        if (wide && !gl.getExtension('OES_element_index_uint')) {
+        // WebGL2 reserves the largest index of the chosen type for primitive restart.
+        const maxIndex = this.api === 'webgl2' ? 65534 : 65535;
+        const wide = indices.some((index) => index > maxIndex);
+        if (wide && this.api === 'webgl' && !gl.getExtension('OES_element_index_uint')) {
           throw glFailure(gl, '32-bit mesh indices require OES_element_index_uint.');
         }
         const packed = wide ? Uint32Array.from(indices) : Uint16Array.from(indices);
@@ -460,17 +509,32 @@ export class GlMeshRenderer {
         }
         const input = material.textures?.[uniform.name];
         if (input === undefined) throw new Error(`Missing active sampler texture ${uniform.name}.`);
-        return { uniform, input, image: typeof input === 'string' ? null : await loadBattleImage(input.url) };
+        return { uniform, input, image: typeof input === 'string' ? null : await loadBattleImage(input.url, this.bitmapTextures) };
       }));
       this.assertReady();
-      gl.activeTexture(gl.TEXTURE0);
       for (const { uniform, input, image } of images) {
-        textures.push({ uniform, texture: uploadTexture(gl, input, image, uniform.name, this.compositeEffects) });
+        // WebGL unpack flags are ignored for ImageBitmap inputs. Decode the same orientation explicitly.
+        const flipped = image && this.bitmapTextures ? await createImageBitmap(image, {
+          imageOrientation: 'flipY', premultiplyAlpha: 'none',
+        }) : undefined;
+        try {
+          this.assertReady();
+          gl.activeTexture(gl.TEXTURE0);
+          textures.push({ uniform, texture: uploadTexture(gl, input, image, flipped, uniform.name, this.compositeEffects) });
+        } finally {
+          flipped?.close();
+        }
       }
       const handle = { attributes: attributes.map(({ name }) => name) };
-      this.materials.set(handle, {
+      const draw: MaterialProgram = {
         program, attributes, uniforms: uniforms.filter((info) => !samplers.includes(info)), textures, material,
-      });
+      };
+      const batch = this.instancing && this.createBatchProgram(draw);
+      if (batch) {
+        draw.batch = batch;
+        this.usesInstancedMaterials = true;
+      }
+      this.materials.set(handle, draw);
       return handle;
     } catch (error) {
       if (!this.invalidated) {
@@ -478,6 +542,43 @@ export class GlMeshRenderer {
         gl.deleteProgram(program);
       }
       throw error;
+    }
+  }
+
+  private createBatchProgram(base: MaterialProgram): BatchProgram | undefined {
+    const gl = this.gl;
+    const { material, attributes } = base;
+    const sources = batchMeshShader(material.vertexShader, material.fragmentShader, new Set(attributes.map(x => x.name)));
+    if (!sources) return undefined;
+    let program: WebGLProgram | undefined;
+    try {
+      program = linkProgram(gl, { vertexShader: sources.vertex, fragmentShader: material.fragmentShader });
+      const reflected = reflectProgram(gl, program, true);
+      const instanceFields: MeshInstanceAttribute[] = [];
+      const instanceAttributes: number[] = [];
+      const meshAttributes = reflected.attributes.filter(({ name, location }) => {
+        if (!isMeshInstanceAttribute(name)) return true;
+        instanceFields.push(name);
+        instanceAttributes.push(location);
+        return false;
+      });
+      const textures: DrawProgram['textures'] = [];
+      const uniforms = reflected.uniforms.filter(uniform => {
+        if (uniform.name === 'sfUseCustom1') return false;
+        if (uniform.type !== gl.SAMPLER_2D) return true;
+        const texture = base.textures.find(input => input.uniform.name === uniform.name)?.texture;
+        if (!texture) throw new Error(`Missing texture for instanced sampler ${uniform.name}.`);
+        textures.push({ uniform, texture });
+        return false;
+      });
+      return { program, attributes: meshAttributes, uniforms, textures, instanceFields, instanceAttributes,
+        custom1: reflected.uniforms.find(info => info.name === 'sfUseCustom1')?.location,
+        needsInverse: instanceFields.some(name => name.startsWith('sfInverse')) };
+    } catch (error) {
+      if (program) gl.deleteProgram(program);
+      // A device may lack enough vertex attributes for the variant. The original program still draws it.
+      if (error instanceof GlContextLost) throw error;
+      return undefined;
     }
   }
 
@@ -520,6 +621,27 @@ export class GlMeshRenderer {
     this.endFrame();
   }
 
+  drawRange(commands: readonly { command: GlMeshInstance }[], from: number, to: number): void {
+    const ext = this.instancing;
+    for (let start = from; start < to;) {
+      const { command } = commands[start]!;
+      const material = ext && this.materials.get(command.material);
+      const batch = material?.batch;
+      const mesh = batch && this.meshes.get(command.mesh);
+      if (mesh && batch && ext && material) {
+        const needsTint = batch.instanceFields.includes('sfTint') && !mesh.colors;
+        const end = meshBatchEnd(commands, start, to, batch.needsInverse, needsTint);
+        if (end > start + 1) {
+          this.drawBatch(ext, mesh, material.material, batch, commands, start, end);
+          start = end;
+          continue;
+        }
+      }
+      this.draw(command);
+      start++;
+    }
+  }
+
   beginFrame(): void {
     this.assertReady();
     const gl = this.gl;
@@ -544,14 +666,32 @@ export class GlMeshRenderer {
     const mesh = this.meshes.get(instance.mesh);
     const program = this.materials.get(instance.material);
     if (!mesh || !program) throw new Error('This renderer does not own the mesh or material.');
+    this.useMaterial(program, program.material, instance);
+
+    const enabled: number[] = [];
+    try {
+      this.bindMeshAttributes(mesh, program.attributes, instance, enabled, false);
+      if (mesh.indices) {
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices.buffer);
+        gl.drawElements(gl.TRIANGLES, mesh.indices.count, mesh.indices.type, 0);
+      } else {
+        gl.drawArrays(gl.TRIANGLES, 0, instance.mesh.vertexCount);
+      }
+    } finally {
+      for (const location of enabled) gl.disableVertexAttribArray(location);
+    }
+  }
+
+  private useMaterial(program: DrawProgram, material: GlMeshMaterial, instance: GlMeshInstance): void {
+    const gl = this.gl;
     gl.useProgram(program.program);
-    for (const info of program.uniforms) writeUniform(gl, info, program.material, instance);
+    for (const info of program.uniforms) writeUniform(gl, info, material, instance);
     for (const [unit, { uniform, texture }] of program.textures.entries()) {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.uniform1i(uniform.location, unit);
     }
-    const { blend, cull } = program.material;
+    const { blend, cull } = material;
     if (cull) {
       gl.enable(gl.CULL_FACE);
       gl.cullFace(cull === 'front' ? gl.FRONT : gl.BACK);
@@ -565,41 +705,80 @@ export class GlMeshRenderer {
     } else {
       gl.disable(gl.BLEND);
     }
+  }
 
+  private bindMeshAttributes(mesh: MeshBuffers, attributes: ShaderAttribute[], instance: GlMeshInstance,
+    enabled: number[], batched: boolean): void {
+    const gl = this.gl;
+    const tint = !batched && instance.vertexColor ? floats(instance.vertexColor, 4, 'vertexColor') : undefined;
+    for (const { name, location, components } of attributes) {
+      if (!batched && name === 'in_TEXCOORD1' && instance.custom1) {
+        gl.disableVertexAttribArray(location);
+        gl.vertexAttrib4fv(location, floats(instance.custom1, 4, 'custom1'));
+        continue;
+      }
+      const source = mesh.attributes.get(name);
+      if (!source) {
+        gl.disableVertexAttribArray(location);
+        if (name === 'in_COLOR0' && instance.vertexColor) {
+          if (tint) gl.vertexAttrib4fv(location, tint);
+          else gl.vertexAttrib4f(location, 1, 1, 1, 1);
+        } else if (batched && name === 'in_TEXCOORD1' && instance.custom1) {
+          gl.vertexAttrib4f(location, 0, 0, 0, 0);
+        } else {
+          throw new Error(`The mesh has no values for active shader attribute ${name}.`);
+        }
+        continue;
+      }
+      const buffer = name === 'in_COLOR0' && tint ? this.colorBuffer(mesh, tint)
+        : !batched && name === 'in_TEXCOORD0' && instance.uvRect ? this.sheetBuffer(mesh, instance.uvRect) : source.buffer;
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      const size = Math.min(source.components, components);
+      gl.vertexAttribPointer(location, size, gl.FLOAT, false, source.components * 4, 0);
+      gl.enableVertexAttribArray(location);
+      enabled.push(location);
+    }
+  }
+
+  private drawBatch(ext: MeshInstancing, mesh: MeshBuffers, material: GlMeshMaterial, program: BatchProgram,
+    commands: readonly { command: GlMeshInstance }[], start: number, end: number): void {
+    const gl = this.gl;
+    const first = commands[start]!.command;
+    const width = program.instanceFields.length * 4;
+    if (!this.batchBuffer) {
+      const values = new Float32Array(maxMeshBatch * maxMeshInstanceFloats);
+      this.batchBuffer = { values, buffer: this.createBuffer(gl.ARRAY_BUFFER, values, gl.DYNAMIC_DRAW) };
+    }
+    const { values, buffer } = this.batchBuffer;
+    const count = end - start;
+    for (let i = 0; i < count; i++) writeMeshInstance(values, i * width, program.instanceFields, commands[start + i]!.command);
+    this.useMaterial(program, material, first);
+    if (program.custom1) gl.uniform1f(program.custom1, first.custom1 ? 1 : 0);
     const enabled: number[] = [];
+    let instanced = 0;
     try {
-      const tint = instance.vertexColor && floats(instance.vertexColor, 4, 'vertexColor');
-      for (const { name, location, components } of program.attributes) {
-        if (name === 'in_TEXCOORD1' && instance.custom1) {
-          gl.disableVertexAttribArray(location);
-          gl.vertexAttrib4fv(location, floats(instance.custom1, 4, 'custom1'));
-          continue;
-        }
-        const source = mesh.attributes.get(name);
-        if (!source) {
-          if (name !== 'in_COLOR0' || !tint) {
-            throw new Error(`The mesh has no values for active shader attribute ${name}.`);
-          }
-          gl.disableVertexAttribArray(location);
-          gl.vertexAttrib4fv(location, tint);
-          continue;
-        }
-        const buffer = name === 'in_COLOR0' && tint ? this.colorBuffer(mesh, tint)
-          : name === 'in_TEXCOORD0' && instance.uvRect ? this.sheetBuffer(mesh, instance.uvRect) : source.buffer;
-        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-        const size = Math.min(source.components, components);
-        gl.vertexAttribPointer(location, size, gl.FLOAT, false, source.components * 4, 0);
+      this.bindMeshAttributes(mesh, program.attributes, first, enabled, true);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, values.subarray(0, count * width));
+      for (const location of program.instanceAttributes) {
+        gl.vertexAttribPointer(location, 4, gl.FLOAT, false, width * 4, instanced * 16);
         gl.enableVertexAttribArray(location);
-        enabled.push(location);
+        ext.vertexAttribDivisorANGLE(location, 1);
+        instanced++;
       }
       if (mesh.indices) {
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices.buffer);
-        gl.drawElements(gl.TRIANGLES, mesh.indices.count, mesh.indices.type, 0);
+        ext.drawElementsInstancedANGLE(gl.TRIANGLES, mesh.indices.count, mesh.indices.type, 0, count);
       } else {
-        gl.drawArrays(gl.TRIANGLES, 0, instance.mesh.vertexCount);
+        ext.drawArraysInstancedANGLE(gl.TRIANGLES, 0, first.mesh.vertexCount, count);
       }
     } finally {
       for (const location of enabled) gl.disableVertexAttribArray(location);
+      for (let i = 0; i < instanced; i++) {
+        const location = program.instanceAttributes[i]!;
+        ext.vertexAttribDivisorANGLE(location, 0);
+        gl.disableVertexAttribArray(location);
+      }
     }
   }
 
@@ -614,6 +793,8 @@ export class GlMeshRenderer {
     this.invalidated = true;
     this.meshes.clear();
     this.materials.clear();
+    this.batchBuffer = undefined;
+    this.usesInstancedMaterials = false;
   }
 
   dispose(): void {
@@ -623,12 +804,16 @@ export class GlMeshRenderer {
     gl.useProgram(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    if (this.batchBuffer) gl.deleteBuffer(this.batchBuffer.buffer);
     for (const mesh of this.meshes.values()) this.deleteMesh(mesh);
     for (const material of this.materials.values()) {
       for (const { texture } of material.textures) gl.deleteTexture(texture);
       gl.deleteProgram(material.program);
+      if (material.batch) gl.deleteProgram(material.batch.program);
     }
     this.meshes.clear();
     this.materials.clear();
+    this.batchBuffer = undefined;
+    this.usesInstancedMaterials = false;
   }
 }

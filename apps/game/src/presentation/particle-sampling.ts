@@ -69,10 +69,15 @@ export function evaluateCurve(curve: Curve | undefined, at: number, random = 0, 
   const { scale, keys } = curve[0];
   const first = keys[0];
   if (!first) return 0;
-  const upper = keys.findIndex(([time]) => time > at);
+  const upper = firstKeyAfter(keys, at);
   if (upper < 0) return keys.at(-1)![1] * scale;
   if (upper === 0) return first[1] * scale;
   return scale * sampleSegment(keys[upper - 1]!, keys[upper]!, at);
+}
+
+function firstKeyAfter(keys: readonly (readonly [number, ...unknown[]])[], time: number): number {
+  for (let i = 0; i < keys.length; i++) if (keys[i]![0] > time) return i;
+  return -1;
 }
 
 function integratedCurve({ scale, keys }: KeyedCurve, end: number): number {
@@ -107,14 +112,27 @@ function rotationOffset(curve: Curve | undefined, elapsed: number, life: number,
   return life * (integratedCurve(curve[0], 1) + Math.floor(passed / span) * cycle + remainder);
 }
 
+const white = [1, 1, 1];
+
 function gradient(keys: Gradient | undefined, time: number): number[] {
-  if (!keys?.length) return [1, 1, 1];
-  const upper = keys.findIndex(([at]) => at > time);
+  if (!keys?.length) return white;
+  const upper = firstKeyAfter(keys, time);
   if (upper < 0) return keys.at(-1)!.slice(1);
   if (upper === 0) return keys[0]!.slice(1);
-  const [start, ...from] = keys[upper - 1]!;
-  const [end, ...to] = keys[upper]!;
-  return from.map((value, index) => interpolate(value, to[index]!, (time - start) / (end - start)));
+  const from = keys[upper - 1]!, to = keys[upper]!;
+  const fraction = (time - from[0]) / (to[0] - from[0]);
+  const channels = new Array<number>(from.length - 1);
+  for (let i = 1; i < from.length; i++) channels[i - 1] = interpolate(from[i]!, to[i]!, fraction);
+  return channels;
+}
+
+function alphaAt(keys: Gradient | undefined, time: number): number {
+  if (!keys?.length) return 1;
+  const upper = firstKeyAfter(keys, time);
+  if (upper < 0) return keys.at(-1)![1]!;
+  if (upper === 0) return keys[0]![1]!;
+  const from = keys[upper - 1]!, to = keys[upper]!;
+  return interpolate(from[1]!, to[1]!, (time - from[0]) / (to[0] - from[0]));
 }
 
 // Source prefabs use Unity Auto Random Seed. Local sampling does not advance the battle RNG.
@@ -125,9 +143,14 @@ function particleRandom(instance: number, emitter: number, particle: number, pro
   return ((mixed ^ (mixed >>> 15)) >>> 0) / 4294967296;
 }
 
-function rotate(v: Vec3, rotation: Vec3): Vec3 {
+type RotationTerms = [number, number, number, number, number, number];
+
+function rotationTerms(rotation: Vec3): RotationTerms {
   const [x, y, z] = rotation;
-  const cx = Math.cos(x), sx = Math.sin(x), cy = Math.cos(y), sy = Math.sin(y), cz = Math.cos(z), sz = Math.sin(z);
+  return [Math.cos(x), Math.sin(x), Math.cos(y), Math.sin(y), Math.cos(z), Math.sin(z)];
+}
+
+function rotate(v: Vec3, [cx, sx, cy, sy, cz, sz]: RotationTerms): Vec3 {
   // Unity Quaternion.Euler applies its Z, X and Y rotations in this order.
   const a = v[0] * cz - v[1] * sz, b = v[0] * sz + v[1] * cz;
   const c = b * sx + v[2] * cx;
@@ -135,37 +158,46 @@ function rotate(v: Vec3, rotation: Vec3): Vec3 {
 }
 
 export function rotationAxes(rotation: Vec3): [Vec3, Vec3, Vec3] {
-  return [rotate([1, 0, 0], rotation), rotate([0, 1, 0], rotation), rotate([0, 0, 1], rotation)];
+  const axes = rotationTerms(rotation);
+  return [rotate([1, 0, 0], axes), rotate([0, 1, 0], axes), rotate([0, 0, 1], axes)];
 }
 
 function shapeAt(shape: ParticleEmitter['shape'], random: (property: number) => number): { position: Vec3; direction: Vec3 } {
-  if (!shape) return { position: [0, 0, 0], direction: [0, 0, 1] };
-  const phi = random(2) * shape.arc * Math.PI / 180;
-  const radius = shape.radius * Math.sqrt(interpolate((1 - shape.thickness) ** 2, 1, random(3)));
-  const tilt = Math.acos(2 * random(4) - 1);
-  const sphere: Vec3 = [Math.cos(phi) * Math.sin(tilt), Math.sin(phi) * Math.sin(tilt), Math.cos(tilt)];
+  if (!shape) return pointShape;
+  const azimuth = random(2), radial = random(3), elevation = random(4);
+  const box = shape.kind === 5;
+  const usesSphere = !box || shape.randomDirection !== 0;
+  const phi = usesSphere ? azimuth * shape.arc * Math.PI / 180 : 0;
+  const cos = Math.cos(phi), sin = Math.sin(phi);
+  const tilt = usesSphere ? Math.acos(2 * elevation - 1) : 0;
+  const tiltSin = Math.sin(tilt);
+  const sphere: Vec3 = [cos * tiltSin, sin * tiltSin, Math.cos(tilt)];
   let position: Vec3, direction: Vec3;
-  if (shape.kind === 5) {
-    position = [random(2) - .5, random(3) - .5, random(4) - .5];
+  if (box) {
+    position = [azimuth - .5, radial - .5, elevation - .5];
     direction = [0, 0, 1];
   } else if (shape.kind === 0) {
-    const sphereRadius = shape.radius * Math.cbrt(interpolate((1 - shape.thickness) ** 3, 1, random(3)));
+    const sphereRadius = shape.radius * Math.cbrt(interpolate((1 - shape.thickness) ** 3, 1, radial));
     position = [sphereRadius * sphere[0], sphereRadius * sphere[1], sphereRadius * sphere[2]];
     direction = sphere;
   } else {
+    const radius = shape.radius * Math.sqrt(interpolate((1 - shape.thickness) ** 2, 1, radial));
     const angle = shape.coneAngle * Math.PI / 180 * (shape.radius ? radius / shape.radius : 0);
-    position = [Math.cos(phi) * radius, Math.sin(phi) * radius, 0];
-    direction = [Math.cos(phi) * Math.sin(angle), Math.sin(phi) * Math.sin(angle), Math.cos(angle)];
+    position = [cos * radius, sin * radius, 0];
+    const spread = Math.sin(angle);
+    direction = [cos * spread, sin * spread, Math.cos(angle)];
   }
-  const euler = shape.rotation.map((degrees) => degrees * Math.PI / 180) as Vec3;
-  direction = direction.map((value, axis) => interpolate(value, sphere[axis]!, shape.randomDirection)) as Vec3;
+  const axes = rotationTerms(shape.rotation.map((degrees) => degrees * Math.PI / 180) as Vec3);
+  if (usesSphere) direction = direction.map((value, axis) => interpolate(value, sphere[axis]!, shape.randomDirection)) as Vec3;
   if (shape.sphericalDirection) {
     const length = Math.hypot(...position) || 1;
     direction = direction.map((value, axis) => interpolate(value, position[axis]! / length, shape.sphericalDirection)) as Vec3;
   }
-  return { position: rotate(position.map((value, axis) => value * shape.scale[axis]!) as Vec3, euler)
-    .map((value, axis) => value + shape.position[axis]!) as Vec3, direction: rotate(direction, euler) };
+  return { position: rotate(position.map((value, axis) => value * shape.scale[axis]!) as Vec3, axes)
+    .map((value, axis) => value + shape.position[axis]!) as Vec3, direction: rotate(direction, axes) };
 }
+
+const pointShape: { position: Vec3; direction: Vec3 } = { position: [0, 0, 0], direction: [0, 0, 1] };
 
 function particleBirths(source: ParticleEmitter, time: number, instance: number, emitter: number) {
   const cycle = source.loop ? Math.floor(time / source.duration) : 0;
@@ -215,7 +247,7 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
       ? loopStart * life + (elapsed - life) % loopSpan : Math.min(elapsed, life);
     const normalized = age / life;
     const tint = gradient(source.rgb, normalized);
-    const alpha = gradient(source.alpha, normalized)[0]!;
+    const alpha = alphaAt(source.alpha, normalized);
     const startingSize = interpolate(...source.size, random(1));
     const shape = shapeAt(source.shape, random);
     const spawnSpeed = evaluateCurve(source.startSpeed, 0, random(5));

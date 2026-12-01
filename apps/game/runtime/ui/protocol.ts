@@ -1,3 +1,5 @@
+import type { BattlePublishMode, BattlePublishSteps } from '../../src/platform/foreground-clock';
+
 export const UI_PROTOCOL = 'starfall.monster-defense.original-ui/1';
 
 export interface UiControllerState {
@@ -58,11 +60,14 @@ export interface UiStressLoadoutReport {
   }[];
 }
 
+export type UiBattleControl = 'click' | 'shown' | 'transition' | 'presentation-ready' | 'environment' | 'debug-level' | 'start-stress' | 'finish-stress';
+
 export type UiEvent =
-  | { name: 'start-battle'; stageId: number; stress?: true }
+  | { name: 'start-battle'; stageId: number; stress?: true; battleEpoch?: number }
   | { name: 'stress-loadout'; report: UiStressLoadoutReport }
-  | { name: 'battle-close' }
-  | { name: 'world'; state: import('../../src/engine/protocol').RuleState }
+  | { name: 'battle-close'; battleEpoch?: number }
+  | ({ name: 'world'; state: import('../../src/engine/protocol').RuleState; battleEpoch?: number; stateAt?: number; eventSequence?: number } & UiWorldPublication)
+  | { name: 'visual-history'; battleEpoch: number; events: import('./battle-visual-history').BattleVisualEvent[] }
   | { name: 'clear-earned'; stageId: number; assisted?: true }
   | { name: 'progress-save-failed'; endless?: true }
   | { name: 'settlement'; stageId: number; frame: number; win: boolean; loss: boolean; wave: number; kills: number; endless?: EndlessRunOrigin }
@@ -72,6 +77,9 @@ export type UiEvent =
   | { name: 'audio-stop'; id: number | 'bgm' }
   | { name: 'audio-speed'; speed: number }
   | { name: 'battle-clock'; timeScale: number; at: number }
+  | { name: 'rule-steps'; battleEpoch: number; firstStep: number; completedAt: number[] }
+  | { name: 'rule-reference'; battleEpoch: number; at: number; step: number; ready: boolean; timeScale: number; target: number; closed: boolean }
+  | { name: 'rule-control'; battleEpoch: number; inputSequence: number; step: number; at: number; control: UiBattleControl; timeScale: number; applied: boolean }
 
   | { name: 'warn-tips'; text: string }
   | { name: 'souvenir'; kind: 'gift' | 'task' | 'return' }
@@ -85,10 +93,12 @@ export type UiEvent =
 interface Envelope {
   protocol: typeof UI_PROTOCOL;
   session: string;
+  battleEpoch?: number;
 }
 
 export interface UiReadyMessage extends Envelope {
   type: 'ready';
+  clockWake?: 'message' | 'timer';
   requestId: number;
   entryPoint: string;
   windows: string[];
@@ -115,6 +125,24 @@ export interface UiCloseMessage extends Envelope {
 export interface UiEventMessage extends Envelope {
   type: 'event';
   event: UiEvent;
+}
+
+export interface UiWorldPublication {
+  publishSteps?: BattlePublishSteps;
+  publishMode?: BattlePublishMode;
+  publicationKind?: BattlePublishMode;
+  publishedAt?: number;
+}
+
+export interface UiWorldPacketMessage extends Envelope, UiWorldPublication {
+  type: 'world-packet';
+  packet: ArrayBuffer;
+  packetBytes?: number;
+  leaseId?: number;
+  battleEpoch: number;
+  stateAt: number;
+  eventSequence: number;
+  visualSequence: number;
 }
 
 export interface UiLevelUpResult {
@@ -150,6 +178,7 @@ export type UiHostMessage =
   | UiOpsMessage
   | UiCloseMessage
   | UiEventMessage
+  | UiWorldPacketMessage
   | UiSettledMessage
   | UiErrorMessage
   | UiDisposedMessage;
@@ -165,6 +194,20 @@ export interface UiInitRequest {
   assistedStageIds?: readonly number[];
   allUnlocked?: boolean;
   gameplay?: boolean;
+  ruleTelemetry?: boolean;
+  workerBattleClock?: boolean;
+  clockWake?: 'message' | 'timer';
+  publishSteps?: BattlePublishSteps;
+  publishMode?: BattlePublishMode;
+  semanticDamage?: boolean;
+  compactWorldPackets?: boolean;
+  worldPacketPool?: boolean;
+}
+
+export interface UiWorldPacketReturn extends Envelope {
+  type: 'return-world-packet';
+  leaseId: number;
+  packet: ArrayBuffer;
 }
 
 export interface UiClickRequest {
@@ -173,6 +216,7 @@ export interface UiClickRequest {
   requestId: number;
   session: string;
   componentId: number;
+  battleEpoch?: number;
 }
 
 export interface UiDisposeRequest {
@@ -186,10 +230,12 @@ export interface UiPresentationRequest {
   type: 'presentation';
   session: string;
   requestId: number;
+  battleEpoch?: number;
   signal: { kind: 'shown'; rootId: number } | { kind: 'transition'; playId: number; label?: string }
     | { kind: 'tick'; ms: number; stepBudget?: number; resume?: boolean; timeScale?: number } | { kind: 'background' } | { kind: 'debug-level' }
+    | { kind: 'presentation-ready' } | { kind: 'environment'; hidden: boolean; settings: boolean }
     | { kind: 'start-stress' } | { kind: 'finish-stress' }
     | { kind: 'progress'; clearedStageIds: number[]; assistedStageIds: number[] };
 }
 
-export type UiClientRequest = UiInitRequest | UiClickRequest | UiPresentationRequest | UiDisposeRequest;
+export type UiClientRequest = UiInitRequest | UiClickRequest | UiPresentationRequest | UiDisposeRequest | UiWorldPacketReturn;

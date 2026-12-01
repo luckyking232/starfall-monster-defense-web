@@ -7,6 +7,7 @@ const path = require('node:path');
 const { pipeline } = require('node:stream');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
+const { auditBenchmarkVariants, summarizePublicationCadence } = require('./lib/stress-window.cjs');
 
 const app = path.resolve(__dirname, '..');
 const viewport = { width: 1334, height: 750 };
@@ -25,13 +26,31 @@ function options() {
     base: { type: 'string' }, proxy: { type: 'string' }, profile: { type: 'string' }, 'expect-commit': { type: 'string' },
     output: {type:'string',default:path.join(app,'test-results','stress-benchmark')},
     'expect-tree': {type:'string'}, 'pause-samples': {type:'string',default:'0'},
-    resources: {type:'boolean'}, help: { type: 'boolean' },
+    resources: {type:'boolean'}, 'desktop-window': {type:'boolean'}, help: { type: 'boolean' },
+    'battle-clock': {type:'string'}, 'world-batch': {type:'string'}, 'render-owner': {type:'string'}, 'world-packet': {type:'string'},
+    'world-api': {type:'string'},
+    'publish-steps': {type:'string'},
+    'clock-wake': {type:'string'},
+    interpolate: {type:'string'},
+    'publish-mode': {type:'string'},
+    'world-packet-pool': {type:'string'},
+    'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'},
   } });
   if (values.help) {
     console.log([
       'node scripts/benchmark-stress.cjs [--backend canvas|webgl] [--duration 600] [--label NAME]',
       '                     [--dist PATH | --base URL] [--expect-commit SHA] [--expect-tree TREE] [--output DIR]',
       '                     [--proxy URL|direct] [--profile TEST_PROFILE_PATH]',
+      '                     [--desktop-window] (foreground Edge; fixed window after 30 s and the 300 target tier)',
+      '                     [--battle-clock main|worker] [--world-batch legacy|instanced]',
+      '                     [--clock-wake timer|message] (already-due Worker slice)',
+      '                     [--publish-steps 2|4] (Worker clock publication cap)',
+      '                     [--publish-mode full|pose] (pose uses the Worker clock and compact packets)',
+      '                     [--interpolate 0|1] (shared DOM WebGL with Worker clock and publish cap 2)',
+      '                     [--render-owner main|worker] [--world-packet legacy|compact]',
+      '                     [--world-api webgl|webgl2]',
+      '                     [--world-packet-pool 0|1] (with --world-packet compact)',
+      '                     [--damage-batch 0|1] [--damage-semantic 0|1]',
       '                     [--pause-samples N] (a separate input-latency run after warmup)',
       '                     [--resources] (separate heap, Wasm and resource lifecycle diagnostics)',
       'Uses this game project and its locked Playwright dependency; local builds stay on loopback.',
@@ -67,7 +86,32 @@ function options() {
   }
   const pauseSamples=Number(values['pause-samples']);
   assert(Number.isSafeInteger(pauseSamples) && pauseSamples>=0, 'Expected a non-negative pause sample count');
+  assert(!values['desktop-window'] || (!pauseSamples && !values.resources),
+    'Use separate runs for --desktop-window, --pause-samples and --resources');
+  const variant = (key, choices) => {
+    const choice = values[key];
+    assert(choice === undefined || choices.includes(choice), `--${key} must be ${choices.join(' or ')}`);
+    return choice;
+  };
+  const variants = {
+    battleClock: variant('battle-clock', ['main', 'worker']),
+    clockWake: variant('clock-wake',['timer','message']),
+    publishSteps: variant('publish-steps', ['2', '4']),
+    publishMode: variant('publish-mode', ['full', 'pose']),
+    interpolate: variant('interpolate', ['0', '1']),
+    worldBatch: variant('world-batch', ['legacy', 'instanced']),
+    renderOwner: variant('render-owner', ['main', 'worker']),
+    worldPacket: variant('world-packet', ['legacy', 'compact']),
+    worldApi: variant('world-api', ['webgl', 'webgl2']),
+    worldPacketPool: variant('world-packet-pool', ['0', '1']),
+    damageBatch: variant('damage-batch', ['0', '1']),
+    damageSemantic: variant('damage-semantic', ['0', '1']),
+  };
+  assert(variants.interpolate !== '1' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
+    variants.publishSteps === '2' && variants.renderOwner === undefined),
+  '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
   return { backend: values.backend, durationMs, label, base, proxy, profile, pauseSamples, resources: values.resources,
+    desktopWindow: values['desktop-window'], variants,
     outputDir:path.resolve(values.output),
     dist:path.resolve(values.dist), expectedCommit:values['expect-commit'], expectedTree:values['expect-tree'] };
 }
@@ -102,7 +146,7 @@ async function serve(dist) {
   return server;
 }
 
-function installObserver() {
+function installObserver({ recordPublications } = {}) {
   const protocol = 'starfall.monster-defense.original-ui/1';
   const buckets = new Uint32Array(2001);
   const projectilePaths = new Set();
@@ -115,8 +159,12 @@ function installObserver() {
   let invalidTicks = 0;
   const observation = {
     starts: [], closes: 0, choices: 0, hiddenTransitions: 0, scoreEvents: [], workerErrors: [],
-    world: null, lastFrame: 0, maxOpponents: 0, loadout: null,
+    world: null, lastFrame: 0, maxOpponents: 0, loadout: null, battleClock: 'main', worldPacket: null,
+    pooledWorldPackets: 0, returnedWorldPackets: 0,
+    publishSteps: null, publishMode: null, posePublications: 0,
   };
+  const publications = [];
+  if (recordPublications) window.builtinPublications = () => publications;
   window.builtinSoak = () => {
     const p95Rank = Math.ceil(tickCount * .95);
     const p99Rank = Math.ceil(tickCount * .99);
@@ -148,6 +196,8 @@ function installObserver() {
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) observation.hiddenTransitions++; });
   let lastDensityFrame = -30;
+  let battleWorker;
+  window.addEventListener('starfall:compact-world', ({ detail }) => battleWorker?.observeWorld(detail, 'compact'));
   const NativeWorker = window.Worker;
   window.Worker = class extends NativeWorker {
     pendingTicks = new Map();
@@ -160,6 +210,7 @@ function installObserver() {
       this.addEventListener('error', event => observation.workerErrors.push(event.message));
       this.addEventListener('messageerror', () => observation.workerErrors.push('messageerror'));
       this.addEventListener('message', ({ data }) => {
+        if (data?.protocol === protocol && data.type === 'ready') observation.clockWake = data.clockWake;
         if (data?.type === 'settled' || data?.type === 'error') {
           const pending = this.pendingTicks.get(data.requestId);
           if (pending) {
@@ -174,9 +225,17 @@ function installObserver() {
         }
         if (data?.type === 'open' && data.window === 'MiniGameSkillChoiceWindow') observation.choices++;
         if (data?.type === 'error') observation.workerErrors.push({ code: data.code, message: data.message });
+        if (data?.type === 'world-packet' && Number.isSafeInteger(data.leaseId)) observation.pooledWorldPackets++;
         if (data?.type !== 'event') return;
         const event = data.event;
         if (event.name === 'start-battle') {
+          battleWorker = this;
+          observation.battleClock = 'main';
+          observation.worldPacket = null;
+          observation.publishSteps = null;
+          observation.publishMode = null;
+          observation.posePublications = 0;
+          observation.pooledWorldPackets = observation.returnedWorldPackets = 0;
           observation.starts.push({ stageId: event.stageId, stress: event.stress });
           this.tracking = event.stress === true;
           this.speed = 0;
@@ -196,29 +255,40 @@ function installObserver() {
           this.tracking = false;
         }
         if (event.name === 'stress-loadout') observation.loadout = event.report;
+        if (event.name === 'rule-control' && event.applied) observation.battleClock = 'worker';
         if (['clear-earned', 'endless-record', 'progress-save-failed'].includes(event.name) ||
             (event.name === 'settlement' && event.endless)) observation.scoreEvents.push(event);
-        if (event.name !== 'world') return;
-        const state = event.state;
-        this.speed = state.speedIndex;
-        this.paused = state.paused;
-        observation.lastFrame = state.fixedFrame;
-        if (state.fixedFrame - lastDensityFrame >= 30 || !observation.world || state.paused !== observation.world.paused) {
-          let opponents = 0;
-          for (const unit of state.units) if (unit.camp === 2) opponents++;
-          observation.maxOpponents = Math.max(observation.maxOpponents, opponents);
-          observation.world = {
-            frame: state.fixedFrame, opponents, speed: state.speedIndex, paused: state.paused, kills: state.killEnemyCount,
-            projectiles: state.bullets?.length ?? 0, effects: state.effects?.length ?? 0,
-          };
-          retainPaths(projectilePaths, state.bullets);
-          retainPaths(effectPaths, state.effects);
-          lastDensityFrame = state.fixedFrame;
-        }
+        if (event.name === 'world') this.observeWorld(event);
       });
     }
 
+    observeWorld({ state, publishSteps, publishMode, publicationKind, publishedAt, battleEpoch, eventSequence, stateAt }, packet = 'legacy') {
+      observation.worldPacket = packet;
+      if (publishSteps !== undefined) observation.publishSteps = String(publishSteps);
+      if (publishMode !== undefined) observation.publishMode = publishMode;
+      if (publicationKind === 'pose') observation.posePublications++;
+      if (recordPublications && Number.isFinite(publishedAt)) publications.push({ at: publishedAt,
+        receivedAt: performance.timeOrigin + performance.now(), frame: state.fixedFrame, battleEpoch, eventSequence, stateAt,
+        publishSteps, publishMode, publicationKind });
+      this.speed = state.speedIndex;
+      this.paused = state.paused;
+      observation.lastFrame = state.fixedFrame;
+      if (state.fixedFrame - lastDensityFrame >= 30 || !observation.world || state.paused !== observation.world.paused) {
+        let opponents = 0;
+        for (const unit of state.units) if (unit.camp === 2) opponents++;
+        observation.maxOpponents = Math.max(observation.maxOpponents, opponents);
+        observation.world = {
+          frame: state.fixedFrame, opponents, speed: state.speedIndex, paused: state.paused, kills: state.killEnemyCount,
+          projectiles: state.bullets?.length ?? 0, effects: state.effects?.length ?? 0,
+        };
+        retainPaths(projectilePaths, state.bullets);
+        retainPaths(effectPaths, state.effects);
+        lastDensityFrame = state.fixedFrame;
+      }
+    }
+
     postMessage(message, ...args) {
+      if (message?.type === 'return-world-packet') observation.returnedWorldPackets++;
       if (this.tracking && message?.type === 'presentation' && message.signal?.kind === 'tick') {
         if (message.protocol !== protocol || !Number.isSafeInteger(message.requestId) || typeof message.session !== 'string' ||
             this.pendingTicks.size >= 8 || this.pendingTicks.has(message.requestId)) {
@@ -237,13 +307,26 @@ function installObserver() {
 function observePage() {
   const canvas = document.querySelector('canvas[aria-label="战场画面"]');
   const overlay = document.querySelector('.stress-live');
+  const fgui = document.querySelector('canvas[data-damage-batch][data-damage-semantic]');
+  const observation = window.builtinSoak();
   return {
     time: performance.now(), hidden: document.hidden,
     scene: document.querySelector('#app > section.screen')?.getAttribute('aria-label'),
     stressActive: document.querySelector('#app')?.dataset.stressActive === 'true',
     hudText: overlay?.textContent, hudVisible: overlay ? !overlay.hidden : false,
     canvas: canvas && { renderer: canvas.dataset.renderer, width: canvas.width, height: canvas.height },
-    ...window.builtinSoak(),
+    actualVariants: {
+      renderer: canvas?.dataset.renderer, worldApi: canvas?.dataset.worldApi, worldBatch: canvas?.dataset.effectBatching,
+      renderOwner: canvas ? canvas.dataset.renderOwner ?? 'dom-main' : undefined, worldTransport: canvas?.dataset.worldTransport,
+      battleClock: observation.battleClock, worldPacket: observation.worldPacket,
+      clockWake: observation.clockWake,
+      publishSteps: observation.publishSteps,
+      publishMode: observation.publishMode === 'pose' && !observation.posePublications ? 'pose-unused' : observation.publishMode,
+      interpolate: canvas ? canvas.dataset.interpolate ?? '0' : undefined,
+      worldPacketPool: observation.pooledWorldPackets ? (observation.returnedWorldPackets ? '1' : 'no-returns') : '0',
+      damageBatch: fgui?.dataset.damageBatch, damageSemantic: fgui?.dataset.damageSemantic,
+    },
+    ...observation,
   };
 }
 
@@ -262,15 +345,17 @@ function installPauseProbe() {
   document.addEventListener('pointerup',()=>{
     if (armed) { armed=false; current={tap:performance.now(),frameAtTap:lastFrame}; }
   },true);
+  function observeWorld(state) {
+    lastFrame=state.fixedFrame;
+    if(current && state.paused && current.pausedFrame===undefined) current.pausedFrame=lastFrame;
+  }
+  window.addEventListener('starfall:compact-world',({detail})=>observeWorld(detail.state));
   const Base=window.Worker;
   window.Worker=class extends Base {
     constructor(...args) {
       super(...args);
       this.addEventListener('message',({data})=>{
-        if(data?.type==='event' && data.event.name==='world'){
-          lastFrame=data.event.state.fixedFrame;
-          if(current && data.event.state.paused && current.pausedFrame===undefined) current.pausedFrame=lastFrame;
-        }
+        if(data?.type==='event' && data.event.name==='world') observeWorld(data.event.state);
         if(current && data?.type==='open' && data.window==='MiniGameBattlePauseWindow') current.open=performance.now();
       });
     }
@@ -357,11 +442,12 @@ async function main(settings) {
   if (!settings) return;
   const { chromium } = require('playwright');
   const { backend, durationMs, label, proxy, profile, dist, expectedCommit } = settings;
+  const desktop = settings.desktopWindow ? require('./lib/desktop-stress.cjs') : null;
   fs.mkdirSync(settings.outputDir,{recursive:true});
   const output = name => path.join(settings.outputDir, label + name);
   assert(!fs.existsSync(output('.json')), 'This label already contains benchmark evidence');
   const result = {
-    requestedBackend: backend, durationMs, viewport, os: os.version(), cpu: os.cpus()[0]?.model,
+    requestedBackend: backend, variants: settings.variants, durationMs, viewport, os: os.version(), cpu: os.cpus()[0]?.model,
     dist: settings.base ? undefined : dist, proxy, profile, startUtc: new Date().toISOString(),
     workerTickMeasurement: 'Wall time from posting an active positive-speed tick to the matching Worker settled event. Includes queueing, transport, serialization and result delivery. Percentiles use approximately 1 ms histogram buckets, with the 2 s overflow reported as the maximum.',
     samples: [], requestErrors: [], pageErrors: [], otherOrigins: [], screenshotErrors: {},
@@ -372,6 +458,7 @@ async function main(settings) {
   let context;
   let page;
   let resourceProbe;
+  let desktopCapture;
   const sampleResources = async (phase, inventory, frame = null) => {
     const sample = await resourceProbe.sample(phase, { inventory });
     result.resourceDiagnostics.samples.push({ ...sample, frame });
@@ -392,8 +479,9 @@ async function main(settings) {
     const base = settings.base ?? new URL(`http://127.0.0.1:${server.address().port}/`);
     result.base = base.href;
     const launch = {
-      ...(process.platform === 'win32' ? {channel:'msedge'} : {}), headless: true,
-      args: ['--disable-background-networking', ...(proxy === 'direct' ? ['--no-proxy-server'] : [])],
+      ...(desktop || process.platform === 'win32' ? {channel:'msedge'} : {}), headless: !desktop,
+      args: ['--disable-background-networking', ...(proxy === 'direct' ? ['--no-proxy-server'] : []),
+        ...(desktop ? ['--window-position=0,0', '--window-size=1490,900'] : [])],
       ...(proxy === 'direct' ? {} : { proxy: { server: proxy } }),
     };
     const contextOptions = { viewport, deviceScaleFactor: 1, serviceWorkers: 'block' };
@@ -442,14 +530,24 @@ async function main(settings) {
       result.inventorySha256 = crypto.createHash('sha256').update(fs.readFileSync(path.join(dist, 'asset-inventory.json'))).digest('hex');
     }
 
-    await page.addInitScript(installObserver);
+    await page.addInitScript(installObserver, { recordPublications: Boolean(desktop) });
+    if (desktop) await page.addInitScript(desktop.installDesktopObserver);
     if (settings.pauseSamples) await page.addInitScript(installPauseProbe);
     if (settings.resources) {
       const { createBrowserResourcesProbe, resourceMeasurement } = require('./lib/browser-resources.cjs');
       resourceProbe = createBrowserResourcesProbe(page);
       result.resourceDiagnostics = { timingIncludesProbes: true, measurement: resourceMeasurement, samples: [] };
     }
-    await page.goto(base.href, { waitUntil: 'domcontentloaded' });
+    const playerUrl = new URL(base.href);
+    for (const [key, choice] of Object.entries(settings.variants)) {
+      if (choice !== undefined) playerUrl.searchParams.set(key, key === 'worldBatch' ? (choice === 'legacy' ? '0' : '1') : choice);
+    }
+    if (desktop) {
+      playerUrl.searchParams.set('ruleTelemetry', '1');
+      playerUrl.searchParams.set('presentProbe', '1');
+    }
+    await page.goto(playerUrl.href, { waitUntil: 'domcontentloaded' });
+    if (desktop) await page.bringToFront();
     result.channel = await page.locator('meta[name="game-channel"]').getAttribute('content');
     if (settings.base?.hostname.endsWith('.github.io')) assert.equal(result.channel, 'test', 'Expected the isolated Pages test game');
     await page.getByRole('region', { name: '魔物抵御战活动主页', exact: true }).waitFor();
@@ -476,34 +574,37 @@ async function main(settings) {
       await page.getByRole('button', { name: '开始怪海压测', exact: true }).click();
       await page.getByRole('region', { name: '魔物抵御战战场', exact: true }).waitFor();
       await page.locator('.battle-wait').waitFor({ state: 'hidden' });
-      await page.locator('.stress-live').waitFor({ state: 'visible' });
+      if (!desktop) await page.locator('.stress-live').waitFor({ state: 'visible' });
     };
     const exitBattle = async () => {
       await page.getByRole('button', { name: '结束压测', exact: true }).click();
-      await page.getByText('上次采样', { exact: true }).waitFor();
+      if (!desktop) await page.getByText('上次采样', { exact: true }).waitFor();
       await page.getByRole('button', { name: '开始怪海压测', exact: true }).waitFor();
     };
     await openTab();
     if (resourceProbe) await sampleResources('before-first-battle', true);
+    const calibration = desktop ? await desktop.clockCalibration(page) : null;
     await enterBattle();
+    const readyObservedAt = performance.now();
     const first = await page.evaluate(observePage);
-    assert(first.stressActive && first.hudVisible && first.canvas, 'Stress did not reach live world rendering');
+    assert(first.stressActive && (desktop || (first.hudVisible && first.canvas)), 'Stress did not reach live world rendering');
     assert.deepEqual(first.starts, [{ stageId, stress: true }], 'Unexpected start event or stage');
     result.initial = first;
     flush();
-    const activeStart = performance.now();
+    if (desktop) desktopCapture = await desktop.runDesktopWindow({ page, durationMs, output, calibration, legacyReadyAt: readyObservedAt });
+    const activeStart = desktopCapture?.window?.start ?? performance.now();
     let checkpointMs = Math.min(durationMs, 15000);
     let sampledMidpoint = false;
 
-    while (true) {
+    while (!desktop) {
       await sleep(Math.max(0, activeStart + checkpointMs - performance.now()));
       const state = await page.evaluate(observePage);
       assert(state.stressActive && state.hudVisible && !state.hidden && !state.hiddenTransitions && !state.closes && !state.choices,
         'The continuous run lost its foreground battle HUD, opened an upgrade or closed');
       assert(!state.workerErrors.length, `Worker errors: ${JSON.stringify(state.workerErrors)}`);
-      const { time, lastFrame, hudText, canvas, world, maxOpponents, workerTickRoundTrip, paths } = state;
+      const { time, lastFrame, hudText, canvas, world, maxOpponents, workerTickRoundTrip, paths, actualVariants } = state;
       const sample = { utc: new Date().toISOString(), checkpointMs, elapsedWallMs: performance.now() - activeStart,
-        pageTimeMs: time, frame: lastFrame, hudText, canvas, world, maxOpponents, workerTickRoundTrip, paths };
+        pageTimeMs: time, frame: lastFrame, hudText, canvas, world, maxOpponents, workerTickRoundTrip, paths, actualVariants };
       result.samples.push(sample);
       console.log(JSON.stringify({ checkpointMs, elapsedWallMs: Math.round(sample.elapsedWallMs), frame: lastFrame,
         hudText, maxOpponents, workerTickRoundTrip }));
@@ -517,12 +618,15 @@ async function main(settings) {
       checkpointMs = Math.min(durationMs, checkpointMs + 15000);
     }
 
+    const endVariants = (await page.evaluate(observePage)).actualVariants;
+    result.variantVerdict = auditBenchmarkVariants({ renderer: backend, ...settings.variants },
+      [first.actualVariants, ...result.samples.map(sample => sample.actualVariants), endVariants]);
     if(settings.pauseSamples){
       result.inputLatency=await measurePauses(page,settings.pauseSamples);
       flush();
     }
     await openTab();
-    await page.getByText('本次采样', { exact: true }).waitFor();
+    if (!desktop) await page.getByText('本次采样', { exact: true }).waitFor();
     result.elapsedWallMs = performance.now() - activeStart;
     if (resourceProbe) await sampleResources('first-battle-paused', true, (await page.evaluate(observePage)).lastFrame);
     // Settings has already frozen the world. Restore the onscreen HUD only for the screenshot.
@@ -530,14 +634,29 @@ async function main(settings) {
       style: '.web-backdrop { visibility: hidden !important; } .stress-live[hidden] { display: block !important; }' }));
     await exitBattle();
     const report = page.getByRole('region', { name: '压测统计' });
-    result.report = await readReport(report);
+    if (desktopCapture) {
+      result.desktopWindow = await desktopCapture.readEvidence();
+      const { window, clock } = result.desktopWindow;
+      if (window && clock) {
+        const publications = await page.evaluate(() => window.builtinPublications());
+        const offsetMs = clock.start.offsetMs;
+        const file = output('-world-publications.json');
+        fs.writeFileSync(file, JSON.stringify({ window, offsetMs, publications }));
+        result.desktopWindow.publicationCadence = { file, ...summarizePublicationCadence(
+          publications.map(record => ({ ...record, at: record.at - offsetMs })), window) };
+      }
+      flush();
+    }
+    result.report = !desktop || await report.count() ? await readReport(report) : null;
     const loadout = page.getByText('实际配置 · 15 项技能 · 135 次强化', { exact: true });
-    await loadout.click();
-    result.loadoutTable = await page.getByRole('table').innerText();
+    if (!desktop || await loadout.count()) {
+      await loadout.click();
+      result.loadoutTable = await page.getByRole('table').innerText();
+    }
     result.final = await page.evaluate(observePage);
     result.progressAfter = await page.evaluate(progress);
     result.scoresUnchanged = JSON.stringify(result.progressAfter) === JSON.stringify(result.progressBefore);
-    result.backendFallback = result.report.latestConfig.renderer !== backend;
+    result.backendFallback = result.report ? result.report.latestConfig.renderer !== backend : null;
     flush();
     if (resourceProbe) await sampleResources('after-first-exit', true, result.final.lastFrame);
 
@@ -557,16 +676,19 @@ async function main(settings) {
       }
     });
 
-    assert(result.report.activeMs >= durationMs - 5, `Only ${result.report.activeMs} ms recorded out of ${durationMs} ms requested`);
-    assert(result.report.intervals > 0 && result.final.world.frame > first.world.frame, 'No frame progression during the run');
-    assert(Object.values(result.report.worstSecond.counts).every(Number.isFinite), 'Worst second lacks a load count');
-    assert.equal(result.report.latestConfig.speed, 2, 'Unexpected simulation speed');
-    assert(result.final.workerTickRoundTrip.count > 0 && result.final.workerTickRoundTrip.invalidTicks === 0,
-      'No valid positive-speed Worker tick round trips or mismatched protocol');
-    assert.equal(result.report.latestConfig.renderer, result.samples.at(-1).canvas.renderer, 'Report does not match the observed renderer');
+    if (!desktop) {
+      assert(result.report.activeMs >= durationMs - 5, `Only ${result.report.activeMs} ms recorded out of ${durationMs} ms requested`);
+      assert(result.report.intervals > 0 && result.final.world.frame > first.world.frame, 'No frame progression during the run');
+      assert(Object.values(result.report.worstSecond.counts).every(Number.isFinite), 'Worst second lacks a load count');
+      assert.equal(result.report.latestConfig.speed, 2, 'Unexpected simulation speed');
+      assert((endVariants.battleClock === 'worker' || result.final.workerTickRoundTrip.count > 0) && result.final.workerTickRoundTrip.invalidTicks === 0,
+        'No valid positive-speed Worker tick round trips or mismatched protocol');
+      assert.equal(result.report.latestConfig.renderer, result.samples.at(-1).canvas.renderer, 'Report does not match the observed renderer');
+      assert(!result.final.hiddenTransitions, 'Stress lifecycle departed from one visible run');
+    }
     assert.deepEqual(result.final.starts, [{ stageId, stress: true }]);
     assert.equal(result.final.closes, 1, 'Expected exactly one stress run to close');
-    assert(!result.final.stressActive && !result.final.choices && !result.final.hiddenTransitions, 'Stress lifecycle departed from one visible run');
+    assert(!result.final.stressActive && !result.final.choices, 'Stress lifecycle departed from one continuous run');
     assert(result.scoresUnchanged && result.final.scoreEvents.length === 0, 'The stress run changed gameplay records');
     assert(!result.final.workerErrors.length && !result.pageErrors.length && !result.requestErrors.length && !result.otherOrigins.length,
       'The run observed worker, browser, HTTP or external request errors');
@@ -587,12 +709,19 @@ async function main(settings) {
       result.resourceDiagnostics.lifecycle = { starts: secondExit.starts.length, closes: secondExit.closes,
         secondBattleFrame: second.lastFrame };
     }
-    result.complete = true;
+    result.complete = desktop ? result.desktopWindow?.complete === true : true;
     result.screenshotsComplete = Object.keys(result.screenshotErrors).length === 0;
     console.log(JSON.stringify({ result: output('.json'), report: result.report, backendFallback: result.backendFallback,
+      variantVerdict: result.variantVerdict,
+      desktopWindow: result.desktopWindow && { complete: result.desktopWindow.complete, application: result.desktopWindow.application?.status,
+        presented: result.desktopWindow.presented?.status, rule: result.desktopWindow.rule?.status,
+        publicationCadence: result.desktopWindow.publicationCadence },
       workerTickRoundTrip: result.final.workerTickRoundTrip, paths: result.final.paths, screenshotErrors: result.screenshotErrors }));
   } catch (error) {
     result.fatal = error.stack ?? String(error);
+    if (desktopCapture && !result.desktopWindow) {
+      result.desktopWindow = await desktopCapture.readEvidence(error.message);
+    }
     if (page && result.initial && !result.final) {
       result.lastObservation = await page.evaluate(observePage).catch(() => null);
       result.failureScreen = await page.evaluate(() => ({
