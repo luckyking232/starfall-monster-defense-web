@@ -28,19 +28,22 @@ async function installStressClock(page: Page) {
   const rules = page.workers().find(worker => /\/ui-host-worker\.js$/.test(worker.url()));
   if (!rules) throw new Error('Cannot control the stress clock without its native rules Worker');
   await rules.evaluate(() => {
-    const scope: Window = self;
+    const scope = self as unknown as Pick<Window, 'setTimeout' | 'clearTimeout'> & {
+      postMessage(data: { event?: UiEvent }, transfer?: Transferable[]): void;
+    };
     const nativeNow = performance.now.bind(performance);
     const nativeSetTimeout = scope.setTimeout.bind(scope);
     const nativeClearTimeout = scope.clearTimeout.bind(scope);
-    const onMessage = scope.onmessage;
+    const nativePostMessage = scope.postMessage.bind(scope);
     let now: number | undefined;
     let id = 0;
     const timers = new Map<number, { at:number; run():void }>();
     const resumedTimers = new Map<number, number>();
-    scope.onmessage = event => {
-      const request = event.data;
-      if (request?.type === 'presentation' && request.signal?.kind === 'presentation-ready') now ??= nativeNow();
-      onMessage?.call(scope, event);
+    scope.postMessage = (data, transfer) => {
+      // Let the original loading windows run on normal time until Lua registers its fixed update handler.
+      if (data.event?.name === 'rule-reference' && data.event.ready && !data.event.closed) now ??= nativeNow();
+      if (transfer) nativePostMessage(data, transfer);
+      else nativePostMessage(data);
     };
     performance.now = () => now ?? nativeNow();
     scope.setTimeout = (handler, delay = 0, ...args) => {
@@ -71,7 +74,7 @@ async function installStressClock(page: Page) {
         const held = now;
         const resumedAt = nativeNow();
         performance.now = () => held + nativeNow() - resumedAt;
-        scope.onmessage = onMessage;
+        scope.postMessage = nativePostMessage;
         scope.setTimeout = nativeSetTimeout;
         for (const [timerId, timer] of timers) {
           resumedTimers.set(timerId, nativeSetTimeout(() => {
