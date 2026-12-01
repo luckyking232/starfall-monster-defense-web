@@ -34,7 +34,7 @@ function options() {
     interpolate: {type:'string'},
     'publish-mode': {type:'string'},
     'world-packet-pool': {type:'string'},
-    'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'},
+    'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'}, 'damage-commands': {type:'string'},
   } });
   if (values.help) {
     console.log([
@@ -50,7 +50,7 @@ function options() {
       '                     [--render-owner main|worker] [--world-packet legacy|compact]',
       '                     [--world-api webgl|webgl2]',
       '                     [--world-packet-pool 0|1] (with --world-packet compact)',
-      '                     [--damage-batch 0|1] [--damage-semantic 0|1]',
+      '                     [--damage-batch 0|1] [--damage-semantic 0|1] [--damage-commands 0|1]',
       '                     [--pause-samples N] (a separate input-latency run after warmup)',
       '                     [--resources] (separate heap, Wasm and resource lifecycle diagnostics)',
       'Uses this game project and its locked Playwright dependency; local builds stay on loopback.',
@@ -106,7 +106,10 @@ function options() {
     worldPacketPool: variant('world-packet-pool', ['0', '1']),
     damageBatch: variant('damage-batch', ['0', '1']),
     damageSemantic: variant('damage-semantic', ['0', '1']),
+    damageCommands: variant('damage-commands', ['0', '1']),
   };
+  assert(!(variants.damageSemantic === '1' && variants.damageCommands === '1'),
+    'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
   assert(variants.interpolate !== '1' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
     variants.publishSteps === '2' && variants.renderOwner === undefined),
   '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
@@ -324,7 +327,7 @@ function observePage() {
       publishMode: observation.publishMode === 'pose' && !observation.posePublications ? 'pose-unused' : observation.publishMode,
       interpolate: canvas ? canvas.dataset.interpolate ?? '0' : undefined,
       worldPacketPool: observation.pooledWorldPackets ? (observation.returnedWorldPackets ? '1' : 'no-returns') : '0',
-      damageBatch: fgui?.dataset.damageBatch, damageSemantic: fgui?.dataset.damageSemantic,
+      damageBatch: fgui?.dataset.damageBatch, damageSemantic: fgui?.dataset.damageSemantic, damageCommands: fgui?.dataset.damageCommands,
     },
     ...observation,
   };

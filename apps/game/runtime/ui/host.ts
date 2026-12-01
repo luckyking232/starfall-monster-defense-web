@@ -1,5 +1,6 @@
 import { UI_PRELUDE_LUA } from './prelude';
 import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from './battle-hurt-display-optimization';
+import { DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
 import { decodeBattleSnapshot } from './battle-snapshot';
 import { BATTLE_PACKET_LUA, copyRawBattlePacket, takeBattlePacket } from './battle-packet';
 import { BattlePacketPool } from './battle-packet-pool';
@@ -57,6 +58,7 @@ export interface OriginalUiHostOptions {
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
   semanticDamage?: boolean;
+  damageCommands?: boolean;
   compactWorldPackets?: boolean;
   worldPacketPool?: boolean;
   monotonicNow?: () => number;
@@ -83,11 +85,6 @@ export function fail(code: string, message: string): never {
 
 const UI_MANIFEST_PATH = 'assets/runtime/ui/manifest.json';
 const WORKER_BATCH_MS = 1000 / 60;
-const HURT_POPUPS = {
-  NOR_HURT: 'NormalHitNumberTips',
-  CRI_HURT: 'CritHitNumberTips',
-  NOR_TREATMENT: 'GreenHpNumberTips',
-} as const;
 const RUNTIME_MANIFEST_PATH = 'assets/runtime/manifest.json';
 const FGUI_PACKAGE_PATHS = [
   'assets/fgui/ActivityDungeon1017.json',
@@ -352,6 +349,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   const shown = new Set<number>();
   const animations = new Map<number, { nodeId: number; name: string; labels: Set<string> }>();
   const opsBuffer: UiOp[] = [];
+  const damageRows: number[] = [];
   const resolvedWindows = new Map<string, { packageId: string; packageName: string; comName: string }>();
   let entryPoint = '';
   let modelMetadata = '{}';
@@ -386,11 +384,11 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let eventSequence = 0;
   let visualSequence = 0;
 
-  function post(message: UiHostMessage): void {
+  function post(message: UiHostMessage, transfer?: Transferable[]): void {
     if (ruleTelemetry || options.compactWorldPackets) ++eventSequence;
     if (sequencedWorld && (message.type === 'ops' || message.type === 'open' || message.type === 'close')) {
-      options.postMessage({ ...message, battleEpoch });
-    } else options.postMessage(message);
+      options.postMessage({ ...message, battleEpoch }, transfer);
+    } else options.postMessage(message, transfer);
   }
   function postEvent(event: UiEvent): void {
     post({ protocol: UI_PROTOCOL, session, type: 'event', event });
@@ -439,7 +437,13 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   function flushOps(): void {
     if (opsBuffer.length === 0) return;
     const ops = opsBuffer.splice(0, opsBuffer.length);
-    post({ protocol: UI_PROTOCOL, session, type: 'ops', ops });
+    if (damageRows.length === 0) {
+      post({ protocol: UI_PROTOCOL, session, type: 'ops', ops });
+      return;
+    }
+    const damage = new Float64Array(damageRows);
+    damageRows.length = 0;
+    post({ protocol: UI_PROTOCOL, session, type: 'ops', ops, damage }, [damage.buffer]);
   }
 
   function node(id: number): FNode {
@@ -584,12 +588,23 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   }
 
   function showHurtNumber(kind: unknown, value: unknown, x: unknown, y: unknown, unit: unknown): boolean {
-    if (typeof kind !== 'string' || !Object.hasOwn(HURT_POPUPS, kind) || typeof unit !== 'number') return false;
+    if (typeof kind !== 'string' || !Object.hasOwn(DAMAGE_KIND_CODES, kind) || typeof unit !== 'number') return false;
     const hud = windows.get('MiniGameBattleUIWindow');
     if (hud?.state !== 'open' || hud.rootId === null) return false;
+    const code = DAMAGE_KIND_CODES[kind as keyof typeof DAMAGE_KIND_CODES];
+    if (options.damageCommands) {
+      const digits = requireNumber(value, 'hurt value');
+      const left = requireNumber(x, 'hurt x');
+      const top = requireNumber(y, 'hurt y');
+      const tail = opsBuffer.at(-1);
+      if (tail?.op === 'damage-popups' && tail.id === hud.rootId) tail.count++;
+      else pushOp({ op: 'damage-popups', id: hud.rootId, start: damageRows.length / DAMAGE_POPUP_WIDTH, count: 1 });
+      damageRows.push(code, unit, digits, left, top);
+      return true;
+    }
     const parent = node(hud.rootId);
     const pkg = packagesByName.get('ActivityDungeon1017Battle')!;
-    const component = pkg.componentIndex[HURT_POPUPS[kind as keyof typeof HURT_POPUPS]]!;
+    const component = pkg.componentIndex[DAMAGE_POPUP_NAMES[code]]!;
     const popup = buildComponent(pkg.package.id, component, hud.key, null, parent.id);
     const number = node(popup.children[0]!);
     const text = number.children.map(node).find(child => child.name === 'NumberTxt');
@@ -1006,7 +1021,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         shiftHurtNumberStack(String(a), node, pushOp);
         return 0;
       case 'battle.hurt.show':
-        return options.semanticDamage === true && showHurtNumber(a, b, c, d, e);
+        return (options.semanticDamage === true || options.damageCommands === true) && showHurtNumber(a, b, c, d, e);
       case 'transition.scaled': {
         const op = bufferedTransition(opsBuffer, Number(a));
         if(op?.op==='transition-play') op.scaled=b===true;
@@ -1363,7 +1378,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         const bytes = await loadVerified(`assets/runtime/ui/${file}`, entry.payloadSha256 ?? entry.sha256);
         const module = name.replace(/\.lua$/, '');
         const source = decoder.decode(bytes);
-        const adapted = options.gameplay && module === 'MiniGameBattleHurtNum' ? adaptHurtNumberDisplay(source, options.semanticDamage) : source;
+        const adapted = options.gameplay && module === 'MiniGameBattleHurtNum'
+          ? adaptHurtNumberDisplay(source, options.semanticDamage || options.damageCommands) : source;
         sources.set(module, options.allUnlocked && module === STAGE_CHOOSER ? allowStagePractice(source) : adapted);
       }),
     );

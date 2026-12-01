@@ -23,6 +23,7 @@ export class StressSession {
   observe(ops: readonly UiOp[]): void {
     if (!this.metrics) return;
     for (const op of ops) {
+      if (op.op === 'damage-popups') this.emitted += op.count;
       if (op.op === 'child-add' && (damageTips.has(op.item.name) || damageTips.has(op.item.refName ?? ''))) this.emitted++;
     }
   }

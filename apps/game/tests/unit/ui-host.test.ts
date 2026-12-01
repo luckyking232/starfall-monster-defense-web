@@ -944,6 +944,54 @@ test('semantic damage production matches original normal, critical, heal and lat
   expect(await run(true, false)).toEqual(await run(false, false));
 }, 30000);
 
+test('compact damage popups emit ordered anchors without Worker node trees or playback IDs', async () => {
+  const collector = new Collector();
+  const io = nodeIo();
+  let lua!: LuaEngineLike;
+  const transfers: ArrayBuffer[] = [];
+  const host = await makeHost(collector, {
+    gameplay: true, damageCommands: true,
+    postMessage(message, transferred) {
+      collector.post(message);
+      for (const item of transferred ?? []) if (item instanceof ArrayBuffer) transfers.push(item);
+    },
+    io: { ...io, async createLuaEngine(vendor, wasm) {
+      lua = await io.createLuaEngine(vendor, wasm);
+      return lua;
+    } },
+  });
+  try {
+    await host.present(850, host.session, { kind: 'start-stress' });
+    await finishIntro(collector, host);
+    const from = collector.byType('ops').length;
+    await lua.doString(`
+      local target={uid=17654, UIPosition={x=291.9,y=383.9}, cachedDisplayHurtTips={}}
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_HURT,-136.9,target)
+      __HostCall('obj.set',__HostCall('hud.root'),'x',0)
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.CRI_HURT,389,target)
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_TREATMENT,122,target)
+      return #target.cachedDisplayHurtTips
+    `).then(count => expect(count).toBe(0));
+    await host.present(851, host.session, { kind: 'tick', ms: 0 });
+    const batches = collector.byType('ops').slice(from).filter(message => message.damage);
+    expect(batches).toHaveLength(1);
+    const batch = batches[0]!;
+    expect(batch.damage).toBeInstanceOf(Float64Array);
+    expect(Array.from(batch.damage!).slice(0, 15)).toEqual([
+      0,17654,136,291,343, 1,17654,389,291,343, 2,17654,122,291,343,
+    ]);
+    expect(transfers).toContain(batch.damage!.buffer);
+    const root = collector.lastOpen('MiniGameBattleUIWindow').rootId;
+    expect(batch.ops.slice(0,3)).toMatchObject([
+      { op:'damage-popups', id:root, start:0, count:1 },
+      { op:'set', id:root, key:'x', value:0 },
+      { op:'damage-popups', id:root, start:1, count:expect.any(Number) },
+    ]);
+    expect(batch.ops.some(op => op.op === 'transition-play' && op.playId < 0)).toBe(false);
+    expect(batch.ops.some(op => op.op === 'child-add' && /NumberTips$/.test(op.item.name))).toBe(false);
+  } finally { await host.dispose(); }
+}, 30000);
+
 test('the stress loadout applies all 135 original enhancements and their combat effects before the first tick', async () => {
   const collector = new Collector();
   const io = nodeIo(), create = io.createLuaEngine;

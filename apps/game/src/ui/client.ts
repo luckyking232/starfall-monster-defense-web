@@ -31,6 +31,7 @@ export interface OriginalUiInitOptions {
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
   semanticDamage?: boolean;
+  damageCommands?: boolean;
   compactWorldPackets?: boolean;
   worldPacketPool?: boolean;
 }
@@ -248,6 +249,8 @@ export class OriginalUiClient {
       publishMode,
       semanticDamage: options.semanticDamage ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('damageSemantic') === '1'),
+      damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('damageCommands') === '1'),
       compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
       worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&

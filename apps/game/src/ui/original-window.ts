@@ -62,7 +62,7 @@ export class OriginalUiWindow {
         const assets = this.runtime.prepareOps(message.ops);
         if (assets) await assets;
         if (this.disposed) return;
-        for (const op of message.ops) this.apply(op, message.battleEpoch);
+        for (const op of message.ops) this.apply(op, message.battleEpoch, message.damage);
       } else if (message.type === 'close') this.runtime.close(message.window);
       else if (message.type === 'event') {
         if (message.event.name === 'start-battle') this.presentedBattle = message.event.battleEpoch;
@@ -74,7 +74,12 @@ export class OriginalUiWindow {
     }
   }
 
-  private apply(op: UiOp, battleEpoch?: number): void {
+  private apply(op: UiOp, battleEpoch?: number, damage?: Float64Array): void {
+    if (op.op === 'damage-popups') {
+      if (!damage) throw new Error('原飘字批次缺少数据');
+      this.runtime.addDamagePopups(op.id, damage, op.start, op.count);
+      return;
+    }
     if (op.op === 'child-add') {
       this.runtime.addChild(op.id, op.item);
       return;

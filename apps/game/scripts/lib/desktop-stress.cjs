@@ -91,7 +91,8 @@ function installDesktopObserver() {
         if (data?.protocol !== protocol) return;
         if (data.type === 'ops') {
           for (const op of data.ops) {
-            if (op.op === 'child-add' && (damageTips.has(op.item.name) || damageTips.has(op.item.refName))) damageNumbers++;
+            if (op.op === 'damage-popups') damageNumbers += op.count;
+            else if (op.op === 'child-add' && (damageTips.has(op.item.name) || damageTips.has(op.item.refName))) damageNumbers++;
           }
         }
         if (data.type !== 'event') return;

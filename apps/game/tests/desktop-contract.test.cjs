@@ -70,6 +70,26 @@ test('attests actual submissions despite skipped preassigned rule-state IDs', ()
   assert.equal(summarizeFrames(result.frames, { start: 1000, end: 2500 }).stallsOverOneSecond, 1);
 });
 
+test('density samples count every compact popup and ordinary damage-number insertion', () => {
+  const browser = Object.assign(new EventTarget(), { Worker: class extends EventTarget {} });
+  const document = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true });
+  vm.runInNewContext(`(${installDesktopObserver})()`, { window: browser, document, performance });
+  const worker = new browser.Worker();
+  const protocol = 'starfall.monster-defense.original-ui/1';
+  worker.dispatchEvent(new MessageEvent('message', { data: { protocol, type: 'ops', ops: [
+    { op: 'child-add', item: { name: 'NormalHitNumberTips' } },
+    { op: 'damage-popups', start: 0, count: 5 },
+    { op: 'child-add', item: { name: 'Other' } },
+    { op: 'damage-popups', start: 5, count: 2 },
+    { op: 'child-add', item: { refName: 'CritHitNumberTips' } },
+  ] } }));
+  browser.dispatchEvent(new CustomEvent('starfall:compact-world', { detail: { state: { fixedFrame: 30, units: [] } } }));
+  worker.dispatchEvent(new MessageEvent('message', { data: { protocol, type: 'event',
+    event: { name: 'world', state: { fixedFrame: 60, units: [] } },
+  } }));
+  assert.deepEqual(Array.from(browser.desktopStress(true).density, row => row.damageNumbers), [9, 0]);
+});
+
 test('reports missing actual submissions independently of marker IDs and flags historic records', () => {
   const frames = [
     { at: 1000, submitId: 2, frame: 60, submissionSequence: 1 },

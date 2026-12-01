@@ -14,7 +14,7 @@ npm run check:inputs
 npm run test:benchmark
 npm run build
 node scripts/benchmark-stress.cjs --desktop-window --backend canvas --duration 600 --output test-results/desktop-reference
-node scripts/benchmark-stress.cjs --desktop-window --backend webgl --world-api webgl2 --world-batch instanced --battle-clock worker --publish-steps 2 --publish-mode pose --world-packet compact --world-packet-pool 1 --damage-batch 1 --damage-semantic 1 --duration 600 --output test-results/desktop-candidate
+node scripts/benchmark-stress.cjs --desktop-window --backend webgl --world-api webgl2 --world-batch instanced --battle-clock worker --clock-wake message --publish-steps 2 --publish-mode pose --world-packet compact --world-packet-pool 1 --damage-batch 1 --damage-commands 1 --duration 600 --output test-results/desktop-candidate
 ```
 
 Windows 的实体屏幕计时使用 Desktop Duplication，读取专用测试窗口内战场画布的小标记。通过 `CXX` 或 PATH 提供带 Windows SDK 兼容头文件及 D3D11/DXGI 库的 C++17 编译器。规则步由 Worker 独立记录。画布提交、可归属的桌面呈现、后台切换、图形上下文丢失都保留各自记录。系统拒绝窗口前台请求或采样有缺口时，屏幕呈现结论列为待核验。
@@ -24,4 +24,5 @@ Windows 的实体屏幕计时使用 Desktop Duplication，读取专用测试窗�
 - Worker 有独立的战斗时钟，并为设置、暂停、选卡及退出保留原生效边界。四步批次与两步发布可在同一构建对照。中间姿态包允许维持原来的完整界面更新节奏。
 - 合并战场使用原素材、原透明层次及粒子参数批量提交。在相同的 31 个持续怪海画面中，WebGL1 逐实例与 WebGL2 合批的像素完全一致。该段绘制调用中位数从 2,516 降到 332。
 - 紧凑快照从 Lua 源头采集，使用可复用的缓冲，保留视觉事件顺序和轨迹。按原版表示规范化表现时钟后，同一 31 帧在旧格式与紧凑格式间的 RGBA 像素完全一致。规则仍由单一权威状态推进。
+- 原伤害数字可按批次发送锚点，由界面播放原动画。同一段 300 档回放的两条路径均产生 6,298 条飘字，UI 消息由 6,487 条降到 80 条，序列化字节数减少 85.4%。普通、暴击、回血和堆叠画面在 Canvas 和 WebGL 各六组采样中逐像素相同。
 - 工作线程持有战场画布和主线程持有同一渲染器均可单独选择。渲染器切换、图形恢复、半小时资源回收和三场完整成绩用于决定最终默认路径。现阶段保持实验选项供配对验证。

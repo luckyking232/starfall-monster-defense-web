@@ -33,6 +33,7 @@ export interface UiTreeNode {
 
 export type UiOp =
   | { op: 'set'; id: number; key: string; value: string | number | boolean }
+  | { op: 'damage-popups'; id: number; start: number; count: number }
   | { op: 'controller'; id: number; name: string; index: number }
   | { op: 'list-items'; id: number; items: UiTreeNode[] }
   | { op: 'list-add'; id: number; item: UiTreeNode }
@@ -115,6 +116,7 @@ export interface UiOpenMessage extends Envelope {
 export interface UiOpsMessage extends Envelope {
   type: 'ops';
   ops: UiOp[];
+  damage?: Float64Array<ArrayBuffer>;
 }
 
 export interface UiCloseMessage extends Envelope {
@@ -200,6 +202,7 @@ export interface UiInitRequest {
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
   semanticDamage?: boolean;
+  damageCommands?: boolean;
   compactWorldPackets?: boolean;
   worldPacketPool?: boolean;
 }

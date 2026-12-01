@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import { DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from '../../runtime/ui/damage-popup-packet';
 import { layoutList, layoutLoader } from './layout';
 import type { UiOp, UiTreeNode } from '../../runtime/ui/protocol';
 import { installPhaserViewport } from '../platform/viewport';
@@ -68,7 +69,8 @@ interface FguiRenderOptions {
   renderer?: 'canvas' | 'webgl';
 }
 
-const DAMAGE_NUMBERS = new Set(['NormalHitNumberTips', 'CritHitNumberTips', 'GreenHpNumberTips']);
+const DAMAGE_NUMBERS = new Set<string>(DAMAGE_POPUP_NAMES);
+const BATTLE_FGUI_PACKAGE = 'ActivityDungeon1017Battle';
 const DAMAGE_NUMBER_POOL_LIMIT = 96;
 
 function nineSliceAxis(
@@ -114,6 +116,9 @@ export class FguiRuntime {
   private readonly componentIds = new Map<number, { view: string; node: FguiNode }>();
   private readonly transitions = new Map<FguiNode, Map<string, FguiTransitionPlayback<FguiNode>>>();
   private readonly damageNumbers = new Map<string, FguiNode[]>();
+  private readonly damageStacks = new Map<number, Set<FguiNode>>();
+  private nextDamageNodeId = 0;
+  private damageDependencies: FguiDependencies | undefined;
   private readonly damageFrames = new WeakMap<FguiBitmapFont, Map<string, Phaser.Textures.Frame>>();
   private readonly damageBatch: boolean;
   private readonly presses = new Map<number, PointerPress>();
@@ -214,7 +219,9 @@ export class FguiRuntime {
     const registry = this.registry!;
     const atlases = new Set<string>();
     let text = '';
+    let prepareDamage = false;
     for (const op of ops) {
+      if (op.op === 'damage-popups') prepareDamage = true;
       if (op.op === 'set' && op.key === 'text') text += String(op.value);
       else if (op.op === 'set' && op.key === 'url' && op.value) {
         const { item } = registry.itemByUrl(String(op.value));
@@ -226,6 +233,15 @@ export class FguiRuntime {
           text += group.text;
         }
       }
+    }
+    if (prepareDamage) {
+      this.damageDependencies ??= {
+        atlases: new Set(DAMAGE_POPUP_NAMES.flatMap(name => [
+          ...registry.dependencies(registry.component(name, BATTLE_FGUI_PACKAGE), BATTLE_FGUI_PACKAGE).atlases,
+        ])),
+        text: '',
+      };
+      for (const atlas of this.damageDependencies.atlases) atlases.add(atlas);
     }
     return this.loadDependencies({ atlases, text });
   }
@@ -289,6 +305,7 @@ export class FguiRuntime {
     if (view === 'MiniGameBattleUIWindow') {
       for (const pool of this.damageNumbers.values()) for (const node of pool) node.container.destroy(true);
       this.damageNumbers.clear();
+      this.damageStacks.clear();
     }
   }
 
@@ -329,17 +346,57 @@ export class FguiRuntime {
   addChild(parentId: number, item: UiTreeNode): FguiNode {
     const parent = this.find(this.componentPath(parentId));
     const pkg = this.registry!.packageById(item.packageId);
-    const name = parent.children.has(item.name) ? `${item.name}:${item.id}` : item.name;
-    const source = toFguiChild(item);
+    return this.addChildSource(parent, toFguiChild(item), pkg);
+  }
+
+  private addChildSource(parent: FguiNode, source: FguiChild, pkg: FguiPackage): FguiNode {
+    const name = parent.children.has(source.name) ? `${source.name}:${source.id}` : source.name;
     const path = this.childPath(parent, name);
-    const reused = this.activeView === 'MiniGameBattleUIWindow' && DAMAGE_NUMBERS.has(item.name)
-      ? this.damageNumbers.get(`${item.packageId}:${item.componentId}`)?.pop() : undefined;
+    const reused = this.activeView === 'MiniGameBattleUIWindow' && DAMAGE_NUMBERS.has(source.name)
+      ? this.damageNumbers.get(`${pkg.package.id}:${source.src}`)?.pop() : undefined;
     const node = reused ?? this.instantiate(source, pkg.package.name, path, parent);
     if (reused) this.rebindDamageNumber(reused, source, path, parent);
     parent.children.set(name, node);
     parent.container.add(node.container);
     this.updateGears(node);
     return node;
+  }
+
+  addDamagePopups(parentId: number, rows: Float64Array, start: number, count: number): void {
+    const parent = this.find(this.componentPath(parentId));
+    const from = start * DAMAGE_POPUP_WIDTH, end = from + count * DAMAGE_POPUP_WIDTH;
+    if (!Number.isInteger(start) || !Number.isInteger(count) || start < 0 || count < 1 || end > rows.length) {
+      throw new Error('原飘字批次范围无效');
+    }
+    const pkg = this.registry!.package(BATTLE_FGUI_PACKAGE);
+    for (let offset = from; offset < end; offset += DAMAGE_POPUP_WIDTH) {
+      const name = DAMAGE_POPUP_NAMES[rows[offset]!];
+      if (!name) throw new Error('原飘字类型无效');
+      const componentId = pkg.componentIndex[name]!;
+      const definition = pkg.components[componentId]!;
+      const [body] = definition.children!;
+      const originalBody = pkg.components[body!.src!]!;
+      const id = --this.nextDamageNodeId;
+      const target = rows[offset + 1]!;
+      const text = String(rows[offset + 2]!);
+      const node = this.addChildSource(parent, { ...definition, id, src: componentId, packageId: pkg.package.id,
+        x: rows[offset + 3]!, y: rows[offset + 4]!,
+        children: [{ ...body!, children: originalBody.children!.map(child => child.name === 'NumberTxt' ? { ...child, text } : child) }],
+      }, pkg);
+      const stack = this.damageStacks.get(target) ?? new Set<FguiNode>();
+      for (const prior of stack) this.setPosition(prior.path, prior.x, prior.y - prior.height / 2);
+      stack.add(node);
+      this.damageStacks.set(target, stack);
+      if (definition.transitions?.some(transition => transition.name === 'in')) {
+        this.playTransition(id, 'in', { scaled: true, onComplete: () => {
+          stack.delete(node);
+          if (!stack.size) this.damageStacks.delete(target);
+          this.removeChild(id);
+        } });
+      }
+    }
+    const canvas = this.game!.canvas;
+    if (canvas.dataset['damageCommands'] !== '1') canvas.dataset['damageCommands'] = '1';
   }
 
   removeChild(id: number): void {
@@ -547,6 +604,7 @@ export class FguiRuntime {
         }
         this.sys.game.canvas.dataset['damageBatch'] = '0';
         this.sys.game.canvas.dataset['damageSemantic'] = '0';
+        this.sys.game.canvas.dataset['damageCommands'] = '0';
         runtime.scene = this;
         this.input.on(Phaser.Input.Events.POINTER_MOVE, (pointer: Phaser.Input.Pointer) => runtime.movePress(pointer));
         for (const event of [Phaser.Input.Events.POINTER_UP, Phaser.Input.Events.POINTER_UP_OUTSIDE]) {
