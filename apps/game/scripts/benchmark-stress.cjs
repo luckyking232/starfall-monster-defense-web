@@ -21,7 +21,7 @@ const MIME = {
 
 function options() {
   const { values } = parseArgs({ options: {
-    backend: { type: 'string', default: 'canvas' }, duration: { type: 'string', default: '600' },
+    backend: { type: 'string', default: 'webgl' }, duration: { type: 'string', default: '600' },
     dist: { type: 'string', default: path.join(app, 'dist') }, label: { type: 'string' },
     base: { type: 'string' }, proxy: { type: 'string' }, profile: { type: 'string' }, 'expect-commit': { type: 'string' },
     output: {type:'string',default:path.join(app,'test-results','stress-benchmark')},
@@ -791,6 +791,10 @@ async function main(settings) {
       result.resourceDiagnostics = { timingIncludesProbes: true, measurement: resourceMeasurement, samples: [] };
     }
     const playerUrl = new URL(base.href);
+    if (backend === 'canvas' || Object.values(settings.variants).some(choice => choice !== undefined)) {
+      playerUrl.searchParams.set('battleProfile', 'custom');
+      playerUrl.searchParams.set('world', backend);
+    }
     for (const [key, choice] of Object.entries(settings.variants)) {
       if (choice !== undefined) playerUrl.searchParams.set(key, key === 'worldBatch' ? (choice === 'legacy' ? '0' : '1') : choice);
     }
@@ -848,7 +852,8 @@ async function main(settings) {
       await page.getByRole('button', { name: '压测', exact: true }).click();
     };
     const enterBattle = async () => {
-      await page.getByLabel('压测渲染方式', { exact: true }).selectOption(backend);
+      const selector = page.getByLabel('压测渲染方式', { exact: true });
+      if (await selector.count()) await selector.selectOption(backend);
       await page.getByRole('button', { name: '开始怪海压测', exact: true }).click();
       await page.getByRole('region', { name: '魔物抵御战战场', exact: true }).waitFor();
       await page.locator('.battle-wait').waitFor({ state: 'hidden' });

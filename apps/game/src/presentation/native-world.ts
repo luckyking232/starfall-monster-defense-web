@@ -1,3 +1,4 @@
+import { battleOptions } from '../platform/battle-options';
 import { createOrthographicProjection, type Point3 } from './orthographic';
 import { compilePrefabPlayer, drawPrefabSpriteRange, type PrefabSpriteCommand } from './prefab-player';
 import type { RuleState } from '../engine/protocol';
@@ -63,7 +64,7 @@ function loadPrefab(item: Catalog['prefabs'][number]) {
   return entry;
 }
 
-function loadStage(stageId: number, offscreen = false): Promise<StageResources> {
+function loadStage(stageId: number, offscreen: boolean, retryPending = false): Promise<StageResources> {
   const key = `${stageId}:${offscreen ? 'offscreen' : 'dom'}`;
   const cached = recentStages.get(key);
   if (cached) {
@@ -72,7 +73,7 @@ function loadStage(stageId: number, offscreen = false): Promise<StageResources> 
     return Promise.resolve(cached);
   }
   const existing = stageLoads.get(key);
-  if (existing) return existing;
+  if (existing) return retryPending ? existing.catch(() => loadStage(stageId, offscreen)) : existing;
   catalog ??= readJson<Catalog>(new URL('manifest.json', base())).catch(error => { catalog = undefined; throw error; });
   const paths = stageAssets.get(stageId);
   const sprites = catalog.then(async manifest => {
@@ -134,12 +135,12 @@ export class NativeBattlefield {
   constructor(private readonly parent: HTMLElement | undefined, merged: boolean,
     private readonly callbacks: {restored: () => void; fail: (reason: unknown) => void},
     private readonly surface?: OffscreenCanvas, batchEffects?: boolean,
-    private readonly preferWebGL2 = new URLSearchParams(location.search).get('worldApi') === 'webgl2',
+    private readonly preferWebGL2 = battleOptions().get('worldApi') === 'webgl2',
     private readonly shareParticleAges = !surface && merged && typeof location !== 'undefined' &&
-      new URLSearchParams(location.search).get('particleAgeCache') === '1',
+      battleOptions().get('particleAgeCache') === '1',
     private readonly omitUnusedEffectInverse = !surface && merged && typeof location !== 'undefined' &&
-      new URLSearchParams(location.search).get('effectInverse') === 'linked') {
-    this.batchEffects = batchEffects ?? (merged && new URLSearchParams(location.search).get('worldBatch') !== '0');
+      battleOptions().get('effectInverse') === 'linked') {
+    this.batchEffects = batchEffects ?? (merged && battleOptions().get('worldBatch') !== '0');
     this.ready = this.prepareRenderer(merged);
     if (surface) void this.ready.catch(callbacks.fail);
   }
@@ -150,12 +151,14 @@ export class NativeBattlefield {
 
   get api(): 'webgl' | 'webgl2' { return this.effects.renderer.api; }
 
-  static async prefetch(stageId: number): Promise<void> { await loadStage(stageId); }
+  async prefetchStage(stageId: number): Promise<void> {
+    await Promise.all([this.ready, loadStage(stageId, !!this.surface)]);
+  }
 
   async prepareStage(stageId: number): Promise<void> {
     const generation = ++this.generation;
     const dependencies = stageAssets.get(stageId);
-    const [, resources] = await Promise.all([this.ready, loadStage(stageId, !!this.surface)]);
+    const [, resources] = await Promise.all([this.ready, loadStage(stageId, !!this.surface, true)]);
     if (this.disposed || generation !== this.generation) return;
     while (!this.disposed && generation === this.generation) {
       await this.effects.prepare(dependencies);

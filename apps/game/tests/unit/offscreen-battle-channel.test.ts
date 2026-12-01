@@ -152,3 +152,16 @@ test('resolves stage preparation by request ID and rejects outstanding requests 
   channel.close(new Error('transport closed'));
   await expect(stage1).rejects.toThrow('transport closed');
 });
+
+test('prefetch sends an independent hint without consuming a preparation or draw ID', async () => {
+  const sent: BattleRenderRequest[] = [];
+  const channel = new BattleRenderChannel(message => sent.push(message), () => {});
+  channel.prefetchStage(1);
+  const prepared = channel.prepareStage(1);
+  expect(sent).toEqual([{ kind: 'prefetch', stageId: 1 }, { kind: 'prepare', id: 1, stageId: 1 }]);
+  channel.received({ kind: 'prepared', id: 1, batching: 'instanced' });
+  await expect(prepared).resolves.toBe('instanced');
+  channel.close();
+  channel.prefetchStage(2);
+  expect(sent).toHaveLength(2);
+});

@@ -9,6 +9,7 @@ type SnapshotPayload = { state: RuleState; packet?: never; packetBytes?: never }
 export type BattleRenderRequest =
   | { kind: 'init'; surface: OffscreenCanvas; baseUrl: string; batchEffects: boolean; preferWebGL2?: boolean; particleAgeCache?: boolean;
       omitUnusedEffectInverse?: boolean }
+  | { kind: 'prefetch'; stageId: number }
   | { kind: 'prepare'; id: number; stageId: number }
   | { kind: 'economy'; enabled: boolean }
   | { kind: 'direct-port'; key: DirectBattleKey; port: MessagePort; measured: boolean }
@@ -76,6 +77,10 @@ export class BattleRenderChannel {
 
   constructor(private readonly send: (request: BattleRenderRequest, transfer?: Transferable[]) => void,
     private readonly rendered: (state: RuleState, at: number) => void) {}
+
+  prefetchStage(stageId: number): void {
+    if (!this.closed) this.send({ kind: 'prefetch', stageId });
+  }
 
   prepareStage(stageId: number): Promise<EffectBatching> {
     if (this.closed) return Promise.reject(new Error('The battlefield renderer is closed.'));

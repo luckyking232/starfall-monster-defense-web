@@ -1,3 +1,4 @@
+import { battleOptions } from '../platform/battle-options';
 import {
   UI_PROTOCOL,
   type UiEvent,
@@ -302,24 +303,21 @@ export class OriginalUiClient {
     this.stress = false;
     this.progressSlotId = this.progressStore.listSlots().activeSlotId;
     const progress = this.progressStore.load(this.progressSlotId);
-    const query = typeof window === 'undefined' ? undefined : new URLSearchParams(window.location.search);
+    const query = typeof window === 'undefined' ? undefined : battleOptions();
     const requestedMode = query?.get('publishMode');
     const publishMode = options.publishMode ?? (requestedMode === 'pose' || requestedMode === 'step-pose' ? requestedMode : 'full');
     const querySteps = query?.get('publishSteps');
     const fields: Record<string, unknown> = {
       gameplay: options.gameplay === true,
-      ruleTelemetry: options.ruleTelemetry ?? (typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('ruleTelemetry') === '1'),
+      ruleTelemetry: options.ruleTelemetry ?? (query?.get('ruleTelemetry') === '1'),
       workerBattleClock: this.workerBattleClock,
       clockWake: query?.get('clockWake') === 'message' ? 'message' : 'timer',
       publishSteps: options.publishSteps ?? (querySteps === '4' ? 4 : querySteps === '2' || publishMode === 'pose' ? 2 : 4),
       publishMode,
       sourcePosePackets: options.sourcePosePackets ?? query?.get('sourcePosePackets') === '1',
       sourceFullPackets: options.sourceFullPackets ?? query?.get('sourceFullPackets') === '1',
-      semanticDamage: options.semanticDamage ?? (typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('damageSemantic') === '1'),
-      damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('damageCommands') === '1'),
+      semanticDamage: options.semanticDamage ?? (query?.get('damageSemantic') === '1'),
+      damageCommands: options.damageCommands ?? (query?.get('damageCommands') === '1'),
       linearCatapult: query?.get('linearCatapult') === '1',
       annisiCenterSnapshot: query?.get('annisiCenterSnapshot') === '1',
       buffTargetUidSnapshot: query?.get('buffTargetUidSnapshot') === '1',
@@ -329,12 +327,10 @@ export class OriginalUiClient {
       leanUnitMaintenance: query?.get('unitMaintenance') === 'lean',
       weakSummonStorage: query?.get('summonStorage') === 'weak',
       buffDispatch: query?.get('buffDispatch') === 'indexed' ? 'indexed' : 'original',
-      compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
+      compactWorldPackets: options.compactWorldPackets ?? (query?.get('worldPacket') === 'compact'),
       trailHistoryDelta: query?.get('trailHistory') === 'delta',
       audioImpactRepeats: query?.get('audioImpactRepeats') === '1',
-      worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('worldPacketPool') === '1'),
+      worldPacketPool: options.worldPacketPool ?? (query?.get('worldPacketPool') === '1'),
       directBattleRender: query?.get('worldLink') === 'direct',
       activityStartStamp: options.activityStartStamp,
       serverNowStamp: options.serverNowStamp,

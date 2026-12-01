@@ -2,13 +2,13 @@
 
 《星落》活动小游戏「魔物抵御战」的独立网页版。浏览器在本地运行原版 Lua 战斗与 FairyGUI 窗口，保留出怪、角色技能、升级选择和结算规则。支持鼠标和触屏。
 
-**[正式游玩](https://fallstar.online/)** · [测试版](https://luckyking232.github.io/starfall-monster-defense-web/play/) · [桌面优化测试版](https://luckyking232.github.io/starfall-monster-defense-web/play/?world=webgl&worldApi=webgl2&worldBatch=1&battleClock=worker&clockWake=message&worldPacket=compact&worldPacketPool=1&publishSteps=4&publishMode=step-pose&sourcePosePackets=1&sourceFullPackets=1&trailHistory=delta&damageBatch=1&damageCommands=1&damageFlatten=1&linearCatapult=1&buffDispatch=indexed&unitMaintenance=lean&summonStorage=weak&annisiCenterSnapshot=1&audioImpactRepeats=1&particleAgeCache=1&rangeGeometry=scalar&emptyTargetClear=1&buffLedger=linked&damageTimeline=sampled&worldLink=direct&renderOwner=worker&effectInverse=linked&buffTargetUidSnapshot=1) · [下载正式版](https://github.com/luckyking232/starfall-monster-defense-web/releases/latest)
+**[正式游玩](https://fallstar.online/)** · [测试版](https://luckyking232.github.io/starfall-monster-defense-web/play/) · [下载正式版](https://github.com/luckyking232/starfall-monster-defense-web/releases/latest)
 
 ![首关中的蒂娜滚石与防御工事](docs/images/battle.webp)
 
 ## 怎么玩
 
-在活动主页按「前往」，拖动地图并点击关卡牌面。守住防御工事，积累经验后从原技能卡中选择强化。共有 20 个普通关和 1 个循环关。首次启动会加载引擎、游戏脚本和界面图集，进度条显示当前阶段。
+在活动主页按「前往」，拖动地图并点击关卡牌面。守住防御工事，积累经验后从原技能卡中选择强化。共有 20 个普通关和 1 个循环关。普通关、无尽和怪海使用同一套优化配置，支持的浏览器会自动启用 WebGL2 和独立绘制 Worker。首次启动会加载引擎、游戏脚本和界面图集，进度条显示当前阶段。
 
 右上齿轮可调整音乐与音效、显示帧率，以及创建、改名、切换或删除本地存档。音效滑杆 100% 对应原始音量的十分之一，音乐可独立调整。进度保存在当前浏览器与网站地址下。调试页可输入 `ALLSTAGES` 开放当前档的关卡和随关角色，或在战斗中输入 `LEVELUP` 进入原版升级流程。主页有三个可以互动的彩蛋。
 
@@ -18,9 +18,9 @@
 
 ## 全技能怪海压测
 
-从活动主页或选关打开齿轮，进入「压测」，选定 Canvas 或合并 WebGL 后点「开始怪海压测」。开场即有五名角色、15 项技能和 135 次按原版规则应用的强化。关内免选卡，以固定种子和 2 倍速起步，在场活怪目标每 8 个游戏秒从 100 升至 200、300，击退后持续补充。设置中的「实际配置」可展开核对每一项强化。
+从活动主页或选关打开齿轮，进入「压测」，点「开始怪海压测」。开场即有五名角色、15 项技能和 135 次按原版规则应用的强化。关内免选卡，以固定种子和 2 倍速起步，在场活怪目标每 8 个游戏秒从 100 升至 200、300，击退后持续补充。设置中的「实际配置」可展开核对每一项强化。
 
-战场角落显示当前和最差一秒 FPS。设置中的报告还记录整局 P95/P99、最长出图间隔、超过 100 ms 的次数，以及最差一秒的敌人、弹体、特效和新增飘字。点「结束压测」后可在本页复制报告，再用另一种渲染方式重测。压测使用独立战局，不写普通通关进度和无尽纪录。
+战场角落显示当前和最差一秒 FPS。设置中的报告还记录整局 P95/P99、最长出图间隔、超过 100 ms 的次数，以及最差一秒的敌人、弹体、特效和新增飘字。点「结束压测」后可在本页复制报告。压测使用独立战局，不写普通通关进度和无尽纪录。
 
 ## 在自己的电脑运行
 

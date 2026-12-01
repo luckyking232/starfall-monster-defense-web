@@ -132,7 +132,7 @@ for (const [renderer, staticHeal] of [['canvas', true], ['webgl', true], ['webgl
 test('the original player drives local damage commands from live combat', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('./?damageCommands=1&damageBatch=1&battleClock=worker&worldPacket=compact');
+  await page.goto('./');
   await openChooser(page);
   await originalClick(page,145,274);
   await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible();

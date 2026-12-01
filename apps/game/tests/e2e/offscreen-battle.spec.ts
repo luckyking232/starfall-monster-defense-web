@@ -170,17 +170,6 @@ async function pauseRuleWorker(page: Page): Promise<() => Promise<void>> {
   };
 }
 
-// The public desktop test link in README.md uses this profile.
-const desktopOptions = {
-  world: 'webgl', worldApi: 'webgl2', worldBatch: '1', battleClock: 'worker', clockWake: 'message',
-  worldPacket: 'compact', worldPacketPool: '1', publishSteps: '4', publishMode: 'step-pose',
-  sourcePosePackets: '1', sourceFullPackets: '1', trailHistory: 'delta',
-  damageBatch: '1', damageCommands: '1', damageFlatten: '1', linearCatapult: '1', buffDispatch: 'indexed',
-  unitMaintenance: 'lean', summonStorage: 'weak', annisiCenterSnapshot: '1', audioImpactRepeats: '1',
-  particleAgeCache: '1', rangeGeometry: 'scalar', emptyTargetClear: '1', buffLedger: 'linked',
-  damageTimeline: 'sampled', worldLink: 'direct', renderOwner: 'worker', effectInverse: 'linked', buffTargetUidSnapshot: '1',
-};
-
 const cases = [
   {owner:'main', link:'relayed'}, {owner:'worker', link:'relayed'},
   {owner:'worker', link:'direct'}, {owner:'worker', link:'direct-stress'},
@@ -265,8 +254,8 @@ for (const { owner, link } of cases) {
       await route.fulfill({ response, body: `(${observeOffscreenContext.toString()})();\n${await response.text()}` });
     });
     const options = new URLSearchParams(direct
-      ? { ...desktopOptions, ruleTelemetry:'1', presentProbe:'1' }
-      : { world:'webgl', renderOwner:owner, worldPacket:'compact', ruleTelemetry:'1' });
+      ? { ruleTelemetry:'1', presentProbe:'1' }
+      : { battleProfile:'custom', world:'webgl', renderOwner:owner, worldPacket:'compact', ruleTelemetry:'1' });
     await page.goto(`./?${options}`);
     await openChooser(page);
     const stressClock = stressOnly ? await installStressClock(page) : undefined;
@@ -275,7 +264,8 @@ for (const { owner, link } of cases) {
     } else {
       await page.getByRole('button', { name: '网页设置' }).click();
       await page.getByRole('button', { name: '压测', exact: true }).click();
-      await page.getByLabel('压测渲染方式').selectOption('webgl');
+      if (direct) await expect(page.getByLabel('压测渲染方式')).toHaveCount(0);
+      else await page.getByLabel('压测渲染方式').selectOption('webgl');
       await page.getByRole('button', { name: '开始怪海压测' }).click();
     }
     const world = page.getByLabel('战场画面');

@@ -1,3 +1,4 @@
+import { battleOptions } from '../platform/battle-options';
 import Phaser from 'phaser';
 import { DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from '../../runtime/ui/damage-popup-packet';
 import { layoutList, layoutLoader } from './layout';
@@ -150,7 +151,7 @@ export class FguiRuntime {
     private readonly lazyAssets = false,
     private readonly renderOptions: FguiRenderOptions = {},
   ) {
-    const query = new URLSearchParams(location.search);
+    const query = battleOptions();
     this.damageBatch = renderOptions.damageBatch ?? query.get('damageBatch') === '1';
     this.damageFlatten = renderOptions.damageFlatten ?? query.get('damageFlatten') === '1';
     this.damageTimeline = renderOptions.damageTimeline ?? query.get('damageTimeline') === 'sampled';

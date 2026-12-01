@@ -1,3 +1,4 @@
+import { battleOptions } from '../platform/battle-options';
 import type { RuleState } from '../engine/protocol';
 import { takeBattleRenderTransfer } from '../../runtime/ui/battle-packet';
 import { sameDirectBattle, type DirectBattleKey, type DirectDrawReceipt } from '../../runtime/ui/direct-battle-port';
@@ -23,6 +24,7 @@ interface DirectOwnerBinding {
 export interface Battlefield {
   readonly asynchronous?: boolean;
   setEconomy(enabled: boolean): void;
+  prefetchStage(stageId: number): Promise<void>;
   prepareStage(stageId: number): Promise<void>;
   bindDirect?(binding: DirectOwnerBinding): Promise<void>;
   disableDirect?(key: DirectBattleKey): void;
@@ -65,6 +67,7 @@ class OffscreenBattlefield implements Battlefield {
   private readonly transport: Transport;
   private fallback: NativeBattlefield | undefined;
   private fallbackLoad: Promise<void> | undefined;
+  private prefetchedStage: number | undefined;
   private stage: number | undefined;
   private economy = false;
   private disposed = false;
@@ -73,7 +76,7 @@ class OffscreenBattlefield implements Battlefield {
   constructor(private readonly parent: HTMLElement, owner: RenderOwner, batchEffects: boolean,
     private readonly callbacks: BattlefieldCallbacks) {
     const { canvas } = this;
-    const query = new URLSearchParams(location.search);
+    const query = battleOptions();
     canvas.width = 1334;
     canvas.height = 750;
     canvas.style.cssText = 'width:100%;height:100%;display:block';
@@ -114,7 +117,15 @@ class OffscreenBattlefield implements Battlefield {
     else this.channel.setEconomy(enabled);
   }
 
+  async prefetchStage(stageId: number): Promise<void> {
+    if (this.disposed) return;
+    if (this.fallback) return this.fallback.prefetchStage(stageId);
+    this.prefetchedStage = stageId;
+    this.channel.prefetchStage(stageId);
+  }
+
   async prepareStage(stageId: number): Promise<void> {
+    this.prefetchedStage = undefined;
     this.stage = stageId;
     if (this.fallback) {
       await this.fallbackLoad;
@@ -134,12 +145,13 @@ class OffscreenBattlefield implements Battlefield {
     const { port1, port2 } = new MessageChannel();
     try {
       this.transport.postMessage({ kind:'direct-port', key:binding.key, measured:binding.measured, port:port2 }, [port2]);
-      if (!await binding.attach(port1) && this.direct === binding) await this.recover(new Error('Direct source connection unavailable'));
+      if (!await binding.attach(port1) && this.direct === binding) void this.recover(new Error('Direct source connection unavailable'));
     } catch {
       port1.close();
       port2.close();
-      if (this.direct === binding) await this.recover(new Error('Could not transfer the direct source port'));
+      if (this.direct === binding) void this.recover(new Error('Could not transfer the direct source port'));
     }
+    await this.fallbackLoad;
   }
 
   disableDirect(key: DirectBattleKey): void {
@@ -180,6 +192,7 @@ class OffscreenBattlefield implements Battlefield {
 
   reset(): void {
     this.stopDirect();
+    this.prefetchedStage = undefined;
     this.stage = undefined;
     if (this.fallback) this.fallback.reset();
     else this.channel.reset();
@@ -215,13 +228,13 @@ class OffscreenBattlefield implements Battlefield {
 
   private recover(reason: unknown): Promise<void> | undefined {
     if (this.disposed || this.fallback) return this.fallbackLoad;
-    const wasDirect = this.direct !== undefined;
     this.stopDirect();
     this.channel.close(reason instanceof Error ? reason : new Error(String(reason)));
     this.transport.close();
-    const world = this.fallback = new NativeBattlefield(this.parent, wasDirect, this.callbacks);
+    const world = this.fallback = new NativeBattlefield(this.parent, true, this.callbacks);
     world.setEconomy(this.economy);
     const stage = this.stage;
+    if (stage === undefined && this.prefetchedStage !== undefined) void world.prefetchStage(this.prefetchedStage).catch(() => {});
     this.fallbackLoad = (stage === undefined ? Promise.resolve() : world.prepareStage(stage)).then(() => {
       if (!this.disposed && this.stage === stage) this.callbacks.restored();
     }, this.callbacks.fail);
@@ -230,11 +243,11 @@ class OffscreenBattlefield implements Battlefield {
 }
 
 export function createBattlefield(parent: HTMLElement, merged: boolean, callbacks: BattlefieldCallbacks): Battlefield {
-  const query = new URLSearchParams(location.search);
+  const query = battleOptions();
   const owner = query.get('renderOwner');
   if (merged && (owner === 'main' || owner === 'worker')) {
     try { return new OffscreenBattlefield(parent, owner, query.get('worldBatch') !== '0', callbacks); }
-    catch { return new NativeBattlefield(parent, false, callbacks); }
+    catch { /* Try the same renderer on the DOM canvas. */ }
   }
   return new NativeBattlefield(parent, merged, callbacks);
 }

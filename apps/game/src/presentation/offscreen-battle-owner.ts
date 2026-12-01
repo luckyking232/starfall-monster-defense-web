@@ -29,6 +29,9 @@ export function createOffscreenBattleOwner(send: (reply: BattleRenderReply, tran
             }, fail,
           }, request.surface, request.batchEffects, request.preferWebGL2, request.particleAgeCache, request.omitUnusedEffectInverse);
           break;
+        case 'prefetch':
+          void battlefield!.prefetchStage(request.stageId).catch(() => {});
+          break;
         case 'prepare': {
           const current = ++preparation;
           preparedStage = undefined;
@@ -42,7 +45,12 @@ export function createOffscreenBattleOwner(send: (reply: BattleRenderReply, tran
         }
         case 'direct-port': {
           const { key, port, measured } = request;
-          if (!battlefield || preparedStage !== key.stageId || typeof globalThis.requestAnimationFrame !== 'function') { port.close(); break; }
+          if (!battlefield || preparedStage !== key.stageId) { port.close(); break; }
+          if (typeof globalThis.requestAnimationFrame !== 'function') {
+            port.close();
+            fail(new Error('The battlefield renderer cannot schedule animation frames.'));
+            break;
+          }
           direct?.retire();
           const sink = new DirectBattleSink(key, (message, transfer = []) => port.postMessage(message, transfer),
             (state, history, submitId) => {

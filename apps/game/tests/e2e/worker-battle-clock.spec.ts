@@ -91,7 +91,7 @@ async function enter(page: Page, delay: 'pause-close' | 'choice-shown') {
       }
     };
   }, delay);
-  await page.goto('./?battleClock=worker&ruleTelemetry=1');
+  await page.goto('./?ruleTelemetry=1');
   await openChooser(page);
   await originalClick(page, 145, 274);
   await expect.poll(async () => (await observe(page)).step, { timeout: 30000 }).toBeGreaterThan(0);

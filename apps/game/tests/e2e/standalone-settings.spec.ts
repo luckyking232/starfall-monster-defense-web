@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { UiClientRequest, UiHostMessage } from '../../runtime/ui/protocol';
+import type { DirectDrawReceipt } from '../../runtime/ui/direct-battle-port';
 import { originalClick, openChooser } from './navigation';
 
 test('网页设置记住音量和帧率，新旧档独立并能删除', async ({ page }) => {
@@ -91,6 +92,12 @@ test('战斗调试开场及暂停时保留提示，开始推进后升一级进�
   await page.addInitScript(() => {
     const state: LevelupObservation = { frame: 0, paused: false, choices: 0 };
     Object.assign(window, { levelupObservation: state });
+    window.addEventListener('starfall:direct-drawn',event => {
+      state.frame = (event as CustomEvent<DirectDrawReceipt>).detail.frame;
+    });
+    window.addEventListener('starfall:compact-world',event => {
+      state.frame = (event as CustomEvent<{state:{fixedFrame:number}}>).detail.state.fixedFrame;
+    });
     const NativeWorker = window.Worker;
     let introTransition: number | undefined;
     window.Worker = class extends NativeWorker {
@@ -103,8 +110,8 @@ test('战斗调试开场及暂停时保留提示，开始推进后升一级进�
           }
           if (data.type === 'event' && data.event.name === 'world') {
             state.frame = data.event.state.fixedFrame;
-            state.paused = data.event.state.paused === true;
           }
+          if (data.type === 'event' && data.event.name === 'battle-clock') state.paused = data.event.timeScale === 0;
           if (data.type === 'open' && data.window === 'MiniGameSkillChoiceWindow') state.choices++;
         });
       }

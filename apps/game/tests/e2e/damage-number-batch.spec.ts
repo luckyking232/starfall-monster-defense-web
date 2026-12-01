@@ -91,7 +91,7 @@ for (const renderer of ['canvas', 'webgl'] as const) {
 }
 
 test('live battle hits activate the selected damage producer and glyph batch', async ({ page }) => {
-  await page.goto('./?damageBatch=1&damageSemantic=1');
+  await page.goto('./?battleProfile=custom&damageBatch=1&damageSemantic=1');
   await openChooser(page);
   await originalClick(page, 145, 274);
   await expect(page.getByRole('region', { name: '魔物抵御战战场' })).toBeVisible();

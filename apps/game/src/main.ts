@@ -1,8 +1,8 @@
+import { battleOptions } from './platform/battle-options';
 import { ACTIVITY_START_STAMP, getStage, isStageUnlocked, STAGES } from './content/stages';
 import { ProgressStore } from './platform/progress';
 import { scopedStorage } from './platform/channel';
 import { installViewportTracking } from './platform/viewport';
-import { NativeBattlefield } from './presentation/native-world';
 import { createBattlefield, type Battlefield } from './presentation/offscreen-world';
 import { battlePosePair, sampleBattlePose, type BattlePosePair, type PublishedBattlePose } from './presentation/battle-interpolation';
 import { ConfirmedPoseQueue } from './presentation/confirmed-pose-queue';
@@ -59,15 +59,15 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   const frameTime = new WorldFrameTime();
   const stress = new StressSession();
   const stressReport = new StressReport(root);
-  let stressRenderer: 'webgl' | 'canvas' = 'canvas';
   let loadout: UiStressLoadoutReport | null = null;
   const battleWait = new BattleWait();
   const endlessRecords = new EndlessRecordView(root);
   root.append(battleWait.root);
   worldLayer.hidden = true;
   let world: Battlefield | null = null;
-  const options = new URLSearchParams(location.search);
+  const options = battleOptions();
   const normalRenderer = options.get('world') === 'webgl' ? 'webgl' : 'canvas';
+  let stressRenderer: 'webgl' | 'canvas' = normalRenderer;
   const workerBattleClock = options.get('battleClock') === 'worker';
   const timeQueuedDraws = options.has('poseQueue') && options.get('ruleTelemetry') === '1';
   const directRequested = workerBattleClock && options.get('worldPacket') === 'compact' && options.get('worldLink') === 'direct' &&
@@ -116,17 +116,23 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   let activeKey = '';
   let waitingForWorld: Promise<void> = Promise.resolve();
   let waitingForCurtain: Promise<void> = Promise.resolve();
-  function prepareWorld(stageId: number, battleEpoch?: number): Promise<void> {
-    const preparedGeneration = generation;
-    const renderer = stress.metrics ? stressRenderer : normalRenderer;
+  function battlefieldFor(renderer: 'webgl' | 'canvas'): Battlefield {
     if (world && worldRenderer !== renderer) {
       world.dispose();
       world = null;
     }
     worldRenderer = renderer;
-    const prepared = world ??= createBattlefield(worldLayer,renderer === 'webgl',
-      {restored:redrawWorld, rendered:recordWorld, renderedDirect:recordDirectWorld, fail});
-    prepared.setEconomy(economy);
+    if (!world) {
+      world = createBattlefield(worldLayer,renderer === 'webgl',
+        {restored:redrawWorld, rendered:recordWorld, renderedDirect:recordDirectWorld, fail});
+      world.setEconomy(economy);
+    }
+    return world;
+  }
+
+  function prepareWorld(stageId: number, battleEpoch?: number): Promise<void> {
+    const preparedGeneration = generation;
+    const prepared = battlefieldFor(stress.metrics ? stressRenderer : normalRenderer);
     return prepared.prepareStage(stageId).then(async () => {
       if (!directRequested || battleEpoch === undefined || world !== prepared || generation !== preparedGeneration) return;
       const key = { session:client.sessionId, stageId, epoch:battleEpoch, route:preparedGeneration };
@@ -154,7 +160,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     const suggested = save.allUnlocked || isStageUnlocked(next, completed, Date.now() / 1000) ? next : previous;
     void Promise.allSettled([
       Promise.resolve().then(prepareCurtain),
-      suggested ? NativeBattlefield.prefetch(suggested.id) : undefined,
+      suggested ? Promise.resolve().then(() => battlefieldFor(normalRenderer).prefetchStage(suggested.id)) : undefined,
       Promise.resolve().then(() => view.runtime.prepareWindows(battleWindows)),
       Promise.resolve().then(() => audio.prepareMusic()),
     ]);

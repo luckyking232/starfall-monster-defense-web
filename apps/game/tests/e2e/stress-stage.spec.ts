@@ -1,5 +1,6 @@
 import {expect,test} from '@playwright/test';
 import type {UiClientRequest,UiHostMessage} from '../../runtime/ui/protocol';
+import type {DirectDrawReceipt} from '../../runtime/ui/direct-battle-port';
 import {openChooser,originalClick} from './navigation';
 
 test('从空档设置进入全技能怪海，报告最慢时段并保留原存档',async({page},info)=>{
@@ -7,6 +8,18 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await page.addInitScript(()=>{
     const seen={starts:0,frame:0,opponents:0,heroes:[] as number[],choiceWindows:0,clicks:0};
     Object.assign(window,{stressObservation:seen});
+    const remember = (frame:number,opponents:number) => {
+      seen.frame=frame;
+      seen.opponents=Math.max(seen.opponents,opponents);
+    };
+    window.addEventListener('starfall:direct-drawn',event=>{
+      const {frame,counts}=(event as CustomEvent<DirectDrawReceipt>).detail;
+      remember(frame,counts.opponents);
+    });
+    window.addEventListener('starfall:compact-world',event=>{
+      const {state}=(event as CustomEvent<{state:{fixedFrame:number;units:{camp:number}[]}}>).detail;
+      remember(state.fixedFrame,state.units.filter(unit=>unit.camp===2).length);
+    });
     const Base=window.Worker;
     window.Worker=class extends Base {
       override postMessage(message:UiClientRequest,options?:StructuredSerializeOptions|Transferable[]) {
@@ -16,13 +29,12 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
       constructor(url:string|URL,options?:WorkerOptions){
         super(url,options);
         this.addEventListener('message',({data}:MessageEvent<UiHostMessage>)=>{
-          if(data.type==='event' && data.event.name==='start-battle') { seen.starts++; seen.frame=0; }
+          if(data.type==='event' && data.event.name==='start-battle') { seen.starts++; seen.frame=0; seen.opponents=0; }
+          if(data.type==='event' && data.event.name==='stress-loadout') seen.heroes=data.event.report.cards.map(card=>card.id);
           if(data.type==='open' && data.window==='MiniGameSkillChoiceWindow') seen.choiceWindows++;
           if(data.type==='event' && data.event.name==='world'){
             const s=data.event.state;
-            seen.frame=s.fixedFrame;
-            seen.opponents=Math.max(seen.opponents,s.units.filter(u=>u.camp===2).length);
-            seen.heroes=[...new Set(s.units.filter(u=>u.cardId>=78000101&&u.cardId<=78000105).map(u=>u.cardId))];
+            remember(s.fixedFrame,s.units.filter(u=>u.camp===2).length);
           }
         });
       }
@@ -50,11 +62,12 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await expect(page.locator('#startup')).toHaveCount(0);
   const before=await saveKeys();
   await openTab();
+  await expect(page.getByLabel('压测渲染方式')).toHaveCount(0);
   await page.getByRole('button',{name:'开始怪海压测'}).click();
   await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible({timeout:45000});
   await expect.poll(async()=>(await observation()).opponents,{timeout:25000}).toBeGreaterThanOrEqual(60);
   await expect.poll(async()=>(await observation()).frame,{timeout:20000}).toBeGreaterThan(125);
-  expect((await observation()).heroes).toHaveLength(5);
+  expect((await observation()).heroes.sort((a,b)=>a-b)).toEqual([78000101,78000102,78000103,78000104,78000105]);
   await pressHudOnce(163,'战斗暂停');
   await openTab();
   await expect(page.getByRole('dialog')).toContainText('P99');
@@ -82,7 +95,6 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await page.getByRole('button',{name:'关闭',exact:true}).click();
   await openChooser(page);
   await openTab();
-  await page.getByLabel('压测渲染方式').selectOption('webgl');
   await page.getByRole('button',{name:'开始怪海压测'}).click();
   await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible({timeout:45000});
   await expect.poll(async()=>(await observation()).frame,{timeout:20000}).toBeGreaterThan(100);

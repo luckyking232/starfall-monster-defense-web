@@ -1,3 +1,4 @@
+import { battleOptions } from '../platform/battle-options';
 import type { UiLevelUpResult, UiStressLoadoutReport } from '../../runtime/ui/protocol';
 import { ProgressStore } from '../platform/progress';
 import { isTestSite } from '../platform/channel';
@@ -48,7 +49,7 @@ export class WebSettings {
   private selected = '';
   private readonly slotId: string;
   private previousFocus: HTMLElement | null = null;
-  private stressRenderer: 'canvas' | 'webgl' = new URLSearchParams(location.search).get('world') === 'webgl' ? 'webgl' : 'canvas';
+  private stressRenderer: 'canvas' | 'webgl' = battleOptions().get('world') === 'webgl' ? 'webgl' : 'canvas';
   private startingStress = false;
 
   constructor(root: HTMLElement, private readonly storage: Storage | null, private readonly progress: ProgressStore,
@@ -108,6 +109,21 @@ export class WebSettings {
     (this.previousFocus?.isConnected && this.previousFocus !== document.body ? this.previousFocus : this.launcher).focus({preventScroll:true});
   }
 
+  private addRendererSelector(): void {
+    const row = element('label','web-stress-backend');
+    const select = element('select');
+    select.setAttribute('aria-label','压测渲染方式');
+    for (const [value,text] of [['canvas','Canvas'],['webgl','合并 WebGL']] as const) {
+      const option = element('option',undefined,text);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = this.stressRenderer;
+    select.onchange = () => { this.stressRenderer = select.value === 'webgl' ? 'webgl' : 'canvas'; };
+    row.append('渲染方式 ',select);
+    this.body.append(row);
+  }
+
   private showSettings(tab = 0): void {
     this.open(isTestSite() ? '网页设置 · 测试版' : '网页设置');
     const nav = element('nav');
@@ -131,17 +147,7 @@ export class WebSettings {
       this.body.append(element('p','web-meta','五名角色开场解锁全部技能，每人分配 27 次强化。达到词条上限的次数转给本角色其他可升级词条。'));
       const tierSeconds = STRESS_STAGE.tierFrames / RULES_FPS;
       this.body.append(element('p','web-meta',`开场 ${STRESS_STAGE.initialSpeed}×。在场活怪目标每 ${tierSeconds} 个游戏秒由 ${STRESS_STAGE.initialMonsters} 升至 ${stressMonsterTarget(STRESS_STAGE.tierFrames)}、${STRESS_STAGE.maxMonsters}，持续补怪。城墙可恢复，全程免选卡，压测成绩单独统计。`));
-      const row = element('label','web-stress-backend');
-      const select = element('select');
-      select.setAttribute('aria-label','压测渲染方式');
-      for (const [value,text] of [['canvas','Canvas（默认）'],['webgl','合并 WebGL（实验）']] as const) {
-        const option = element('option',undefined,text);
-        option.value = value;
-        select.append(option);
-      }
-      select.value = this.stressRenderer;
-      select.onchange = () => { this.stressRenderer = select.value === 'webgl' ? 'webgl' : 'canvas'; };
-      row.append('渲染方式 ',select);
+      if (battleOptions().get('battleProfile') === 'custom') this.addRendererSelector();
       const start = button('开始怪海压测',async () => {
         if (this.startingStress || !this.controls.canStartStress()) return;
         this.startingStress = true;
@@ -155,7 +161,7 @@ export class WebSettings {
       });
       const actions = element('div','web-actions');
       actions.append(start);
-      this.body.append(row,actions);
+      this.body.append(actions);
     } else if (this.controls.canFinishStress()) {
       const finish = button('结束压测',async () => {
         finish.disabled = true;
