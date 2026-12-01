@@ -11,6 +11,7 @@ export interface GameAudioCue {
   loop?: boolean;
   frame?: number;
   impactFamily?: string;
+  maxInstances?: number;
 }
 
 export interface GameAudioMusicLayer {
@@ -62,7 +63,7 @@ interface Voice {
   sources: Map<AudioSource, GainNode | undefined>;
   starting: boolean;
   keepBuffers: boolean;
-  oneShot?: { frame: number; requestedAt: number; family?: string; when?: number };
+  oneShot?: { frame: number; requestedAt: number; family?: string; when?: number; maxInstances?: number };
   retiring?: true;
 }
 
@@ -107,7 +108,7 @@ export class GameAudio {
   private backgrounded: boolean;
   private sfxRate = 1;
   private sfxAnchor: { frame: number; when: number } | undefined;
-  private readonly latestImpactFrame = new Map<string, number>();
+  private readonly latestImpact = new Map<string, { frame: number; count: number }>();
   private readonly volumes = { bgm: 1, sfx: MAX_SFX_GAIN };
   private readonly outputs = new Map<GameAudioCue['kind'], GainNode>();
 
@@ -166,15 +167,25 @@ export class GameAudio {
   }
 
   async play(cue: GameAudioCue): Promise<void> {
-    const { frame, impactFamily: family } = cue;
+    const { frame, impactFamily: family, maxInstances } = cue;
     let oneShot: Voice['oneShot'];
     if (cue.kind === 'sfx' && !cue.loop && frame !== undefined) {
       if (family) {
-        const previous = this.latestImpactFrame.get(family);
-        if (previous !== undefined && frame <= previous) return;
-        this.latestImpactFrame.set(family, frame);
+        const previous = this.latestImpact.get(family);
+        if (previous) {
+          if (frame < previous.frame) return;
+          if (frame > previous.frame) {
+            previous.frame = frame;
+            previous.count = 0;
+          }
+          if (previous.count >= (maxInstances ?? 1)) return;
+          previous.count++;
+        } else {
+          this.latestImpact.set(family, { frame, count: 1 });
+        }
       }
-      oneShot = { frame, requestedAt: performance.now(), ...(family ? { family } : {}) };
+      oneShot = { frame, requestedAt: performance.now(), ...(family ? { family } : {}),
+        ...(maxInstances !== undefined ? { maxInstances } : {}) };
     }
     return this.playVoice(cue.id, cue.kind, [{
       ...cue,
@@ -235,7 +246,7 @@ export class GameAudio {
   stopAll(): void {
     for (const voice of this.voices.values()) this.remove(voice);
     this.sfxAnchor = undefined;
-    this.latestImpactFrame.clear();
+    this.latestImpact.clear();
     this.sceneLoads.abort();
     this.sceneLoads = new AbortController();
     this.buffers.clear();
@@ -325,7 +336,7 @@ export class GameAudio {
       // A cold sample can resolve several requests together. Keep the newest
       // impact if their intended onsets already passed while it was decoding.
       if (this.expired(voice) || (cue?.family && now - planned > SFX_LATE_SECONDS &&
-          (this.latestImpactFrame.get(cue.family) ?? cue.frame) > cue.frame)) {
+          (this.latestImpact.get(cue.family)?.frame ?? cue.frame) > cue.frame)) {
         this.remove(voice);
         return;
       }
@@ -334,7 +345,7 @@ export class GameAudio {
       for (const { layer, buffer } of layers) {
         this.startLayer(context, voice, layer, buffer, anchor + layer.startOffsetSeconds);
       }
-      if (cue?.family) this.fadeExcessImpact(cue.family);
+      if (cue?.family) this.limitImpactVoices(cue.family, cue.maxInstances);
     } catch (error) {
       if (this.voices.get(voice.id) !== voice) return;
       this.remove(voice);
@@ -344,15 +355,20 @@ export class GameAudio {
     }
   }
 
-  private fadeExcessImpact(family: string): void {
+  private limitImpactVoices(family: string, maxInstances?: number): void {
     const active = [...this.voices.values()]
       .filter(voice => voice.oneShot?.family === family && !voice.retiring && voice.sources.size > 0)
       .sort((a, b) => a.oneShot!.when! - b.oneShot!.when!);
-    if (active.length <= IMPACT_TAILS) return;
+    const limit = maxInstances ?? IMPACT_TAILS;
+    if (active.length <= limit) return;
     const oldest = active[0]!;
-    const when = active[IMPACT_TAILS]!.oneShot!.when!;
+    const when = active[limit]!.oneShot!.when!;
     oldest.retiring = true;
     for (const [source, gain] of oldest.sources) {
+      if (maxInstances !== undefined) {
+        source.stop(when);
+        continue;
+      }
       gain?.gain.setValueAtTime(gain.gain.value, when);
       gain?.gain.linearRampToValueAtTime(0, when + IMPACT_FADE_SECONDS);
       source.stop(when + IMPACT_FADE_SECONDS);

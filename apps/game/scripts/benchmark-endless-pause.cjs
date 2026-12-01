@@ -244,7 +244,8 @@ async function main(config) {
     page.on('response', response => { if (response.status() >= 400) report.errors.push(`${response.status()} ${response.url()}`); });
     page.on('requestfailed', request => report.errors.push(`${request.failure()?.errorText} ${request.url()}`));
     await page.addInitScript(installProbe, { stageId: stage, hudWindow, hudLabel, pauseLabel });
-    await page.goto(origin, { waitUntil: 'domcontentloaded' });
+    // This historical baseline measures the JSON world stream on the Canvas backend.
+    await page.goto(origin + '/?battleProfile=custom&world=canvas', { waitUntil: 'domcontentloaded' });
     const scene = name => page.getByRole('region', { name, exact: true });
     const current = () => page.evaluate(() => window.endlessPauseProbe.view());
     const visit = async (x, y) => {

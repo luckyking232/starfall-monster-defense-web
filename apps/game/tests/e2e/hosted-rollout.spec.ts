@@ -60,6 +60,13 @@ for (const [label, previousRelease, mount] of launchCases) {
       await page.addInitScript(() => {
         const state = { firstBattleFrame: 0 };
         Object.assign(window, { rolloutState: state });
+        window.addEventListener('starfall:direct-drawn', event => {
+          state.firstBattleFrame = Math.max(state.firstBattleFrame, (event as CustomEvent<{frame:number}>).detail.frame);
+        });
+        window.addEventListener('starfall:compact-world', event => {
+          const { fixedFrame } = (event as CustomEvent<{state:{fixedFrame:number}}>).detail.state;
+          state.firstBattleFrame = Math.max(state.firstBattleFrame, fixedFrame);
+        });
         const WorkerClass = window.Worker;
         window.Worker = class extends WorkerClass {
           constructor(url: string | URL, options?: WorkerOptions) {

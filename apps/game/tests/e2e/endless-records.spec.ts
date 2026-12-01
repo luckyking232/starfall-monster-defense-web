@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openChooser, originalClick } from './navigation';
+import type { DirectDrawReceipt } from '../../runtime/ui/direct-battle-port';
 
 const chooser = (page: Page) => page.getByRole('region', { name: '选择关卡', exact: true });
 const records = (page: Page) => page.getByRole('note', { name: '无尽纪录' });
@@ -13,6 +14,7 @@ async function revealEndless(page: Page): Promise<void> {
 async function startEndless(page: Page): Promise<void> {
   await originalClick(page, 1162, 368);
   await expect(page.getByRole('region', {name: '魔物抵御战战场'})).toBeVisible({ timeout: 30000 });
+  await expect.poll(() => page.evaluate(() => (window as Window & {endlessDraw?:{frame:number}}).endlessDraw?.frame ?? 0)).toBeGreaterThan(0);
 }
 
 async function openExit(page: Page): Promise<void> {
@@ -27,6 +29,10 @@ test('无尽取消退出不记分，确认退出时保存，返回选关和刷�
   await page.addInitScript(() => {
     const prefix = document.querySelector('meta[name="game-channel"]')?.getAttribute('content') === 'test' ? 'starfall.web-test:' : '';
     localStorage.setItem(prefix + 'starfall.monster-defense.settings/3', '{"music":0,"effects":0}');
+    window.addEventListener('starfall:direct-drawn',event => {
+      const receipt = (event as CustomEvent<DirectDrawReceipt>).detail;
+      if (receipt.key.stageId === 78000021) Object.assign(window,{endlessDraw:{frame:receipt.frame}});
+    });
   });
   await page.goto('./');
   await page.getByRole('button', {name: '网页设置'}).click();

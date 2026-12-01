@@ -437,7 +437,7 @@ async function run(browser, origin, variant) {
       }
     };
   },{captureFrames, clockMode, targetStageId, fixedTickMs, stressClip, freezeWorld, gpuTiming, renderPhases});
-  const controls = new URLSearchParams({world:renderer});
+  const controls = new URLSearchParams({battleProfile:'custom',world:renderer});
   if (baseVariant.startsWith('webgl2')) controls.set('worldApi','webgl2');
   if (baseVariant === 'webgl2-compact') controls.set('worldPacket','compact');
   if (baseVariant === 'webgl-legacy') controls.set('worldBatch','0');

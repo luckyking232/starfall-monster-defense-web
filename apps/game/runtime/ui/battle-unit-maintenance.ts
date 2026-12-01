@@ -80,6 +80,20 @@ export function adaptBattleUnitMaintenance(source: string, path: string): string
   }
   if (path.endsWith('/MiniGameBattleUnit.lua')) {
     let adapted = source.replaceAll('\r\n', '\n');
+    for (const [effect, present] of [
+      ['MOVE_SPD_CHANGE_WITH_EFFECT', 'hasMoveSpeedEffect'],
+      ['ANNISI_TALENT_FREEZE', 'hasFreezeEffect'],
+      ['FEINISI_PASSIVE_BLEEDING', 'hasBleedEffect'],
+    ] as const) {
+      const query = `self:ContainEffectId(MINI_GAME_BUFF_EFFECT_ID.${effect})`;
+      const originalRemove = effect === 'MOVE_SPD_CHANGE_WITH_EFFECT' ? `${query} == false` : `false == ${query}`;
+      // The native query only reads the cache. Keep it beside its own effect so
+      // creation or destruction can still affect the later checks.
+      adapted = replaceOriginal(adapted, `    if ${query} and `,
+        `    local ${present} = ${query}\n    if ${present} and `);
+      adapted = replaceOriginal(adapted, `    elseif ${originalRemove} and `,
+        `    elseif ${present} == false and `);
+    }
     adapted = replaceOriginal(adapted, '        self.needDestroy = true', '        self.needDestroy = true\n        __WebMarkSummonExpiry()');
     adapted = replaceOriginal(adapted, '    self.curState = state\n',
       '    self.curState = state\n    if self.needDestroy == true then __WebMarkSummonExpiry() end\n');

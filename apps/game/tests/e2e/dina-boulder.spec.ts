@@ -133,7 +133,7 @@ test('Dina draws the original rolling boulder after selecting 崩山巨岩', asy
 
   const observed = () => page.evaluate(() =>
     (window as Window & { effectEvidence?: Evidence }).effectEvidence!);
-  await page.goto('./');
+  await page.goto('./?battleProfile=custom');
   const choicePackage: FguiPackage = await (await page.request.get('./assets/fgui/ActivityDungeon1017Battle.json')).json();
   const list = choicePackage.components[choicePackage.componentIndex['SkillChoice']!]!.children!.find(({ name }) => name === 'TipsList')!;
   const item = choicePackage.components[list.defaultItem!.slice(13)]!;

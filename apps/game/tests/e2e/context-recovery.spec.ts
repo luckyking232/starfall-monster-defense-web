@@ -112,7 +112,7 @@ for (const renderer of ['canvas', 'webgl'] as const) {
         pixels: {effects:!!effects && probe.paintedPixels.has(effects), hud:!!hud && probe.paintedPixels.has(hud)},
         fatal:document.querySelector('.fatal-panel')?.textContent};
     });
-    await page.goto(renderer === 'webgl' ? './?world=webgl' : './');
+    await page.goto(`./?battleProfile=custom&world=${renderer}`);
     await openChooser(page);
     const beforeSave = await save();
     expect(beforeSave.some(([, value]) => value === '1')).toBe(true);
