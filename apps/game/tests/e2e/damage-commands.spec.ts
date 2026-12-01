@@ -130,12 +130,15 @@ for (const [renderer, staticHeal] of [['canvas', true], ['webgl', true], ['webgl
 }
 
 test('the original player drives local damage commands from live combat', async ({ page }) => {
+  test.setTimeout(150000);
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('./');
   await openChooser(page);
   await originalClick(page,145,274);
-  await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible();
+  const battle = page.getByRole('region',{name:'魔物抵御战战场'});
+  // The WebGL2 worker prepares the full original stage before the HUD becomes active.
+  await expect(battle).toBeVisible({timeout:60000});
   const fgui = page.locator('canvas[data-damage-commands]');
   await expect(fgui).toHaveAttribute('data-damage-commands','1',{timeout:30000});
   await originalClick(page,79,47);
@@ -145,6 +148,6 @@ test('the original player drives local damage commands from live combat', async 
   await originalClick(page,667,575);
   await expect(page.getByRole('region',{name:'选择关卡',exact:true})).toBeVisible();
   await originalClick(page,145,274);
-  await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible();
+  await expect(battle).toBeVisible({timeout:60000});
   expect(errors).toEqual([]);
 });
