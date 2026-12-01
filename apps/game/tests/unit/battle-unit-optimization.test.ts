@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest
 import { BATTLE_UNIT_HP_LISTENERS } from '../../runtime/ui/battle-unit-hp-listeners';
 import { BATTLE_BULLET_HURT_LISTENERS } from '../../runtime/ui/battle-bullet-hurt-listeners';
 import { adaptTimedBattleBuffs } from '../../runtime/ui/battle-timed-buffs';
+import { adaptBattleUnitMaintenance } from '../../runtime/ui/battle-unit-maintenance';
 import { BATTLE_UNIT_OPTIMIZATION } from '../../runtime/ui/battle-unit-optimization';
 import type { LuaEngineLike } from '../../runtime/ui/host';
 
@@ -153,6 +154,48 @@ beforeEach(async () => {
 });
 
 afterEach(() => lua.global.close());
+
+test.each([false, true])('checks each displayed Buff once and keeps effect order with lean maintenance %s', async lean => {
+  const sourcePath = 'combat-prefix/inputs/MiniGameBattleUnit.lua';
+  const source = readFileSync(join(runtime, sourcePath), 'utf8');
+  await lua.doString(adaptBattleUnitMaintenance(source, sourcePath, lean));
+  const queries = await lua.doString(String.raw`
+    local ids=MINI_GAME_BUFF_EFFECT_ID
+    local unit=Unit(12,MINI_GAME_BATTLE_UNIT_TYPE.NORMAL_ENEMY,0,0,0)
+    unit.model={transform={localScale={x=1}}}
+    unit.sortingOrder=1
+    local queries, events={},{}
+    local contains=unit.ContainEffectId
+    function unit:ContainEffectId(id)
+      queries[#queries+1]=id
+      return contains(self,id)
+    end
+    ResourceManager.Instantiate=function(path)
+      local name=path:match('([^/]+)%.prefab$')
+      events[#events+1]='create '..name
+      -- The next category must observe changes made by the preceding action.
+      if name=='Minigame022_slowmotion_buff' then unit.cachedBuffEffectId[ids.ANNISI_TALENT_FREEZE]=1 end
+      return {name=name,transform={}}
+    end
+    ResourceManager.DestroyGameObject=function(model) events[#events+1]='destroy '..model.name end
+    LuaUtil.SetScale=function() end
+
+    unit:UpdateBuffEffect()
+    local idleQueries=#queries
+    assert(#events==0)
+    unit.cachedBuffEffectId[ids.MOVE_SPD_CHANGE_WITH_EFFECT]=1
+    unit:UpdateBuffEffect()
+    assert(unit.moveSpdEffect and unit.freezeEffect and not unit.bloodEffect)
+    unit.cachedBuffEffectId={[ids.FEINISI_PASSIVE_BLEEDING]=1}
+    unit:UpdateBuffEffect()
+    assert(not unit.moveSpdEffect and not unit.freezeEffect and unit.bloodEffect)
+    assert(table.concat(events,'|')==
+      'create Minigame022_slowmotion_buff|create Minigame022_10000118_frost|'..
+      'destroy Minigame022_slowmotion_buff|destroy Minigame022_10000118_frost|create Minigame022_10000101_skill2_buff')
+    return idleQueries
+  `);
+  expect(queries).toBe(3);
+});
 
 test('bullet hurt index keeps native order and fresh snapshots across nested allocation, removal and retargeting', async () => {
   await lua.doString(`
