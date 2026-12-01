@@ -281,6 +281,7 @@ export class OriginalUiClient {
       damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('damageCommands') === '1'),
       linearCatapult: query?.get('linearCatapult') === '1',
+      leanUnitMaintenance: query?.get('unitMaintenance') === 'lean',
       buffDispatch: query?.get('buffDispatch') === 'indexed' ? 'indexed' : 'original',
       compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),

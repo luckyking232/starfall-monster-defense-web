@@ -12,6 +12,7 @@ import { BATTLE_BASE, BATTLE_COMBAT, BATTLE_PLATFORM } from './battle';
 import { STRESS_ARENA_LUA } from './stress-arena';
 import { adaptFeinisiCatapult, BATTLE_PROJECTILE_OPTIMIZATION, REPORT_LINEAR_CATAPULT_USE } from './battle-projectile-optimization';
 import { BATTLE_UNIT_OPTIMIZATION } from './battle-unit-optimization';
+import { adaptBattleUnitMaintenance } from './battle-unit-maintenance';
 import { BATTLE_UNIT_HP_LISTENERS } from './battle-unit-hp-listeners';
 import { BATTLE_BULLET_HURT_LISTENERS, REPORT_BULLET_HURT_USE } from './battle-bullet-hurt-listeners';
 import { adaptTimedBattleBuffs } from './battle-timed-buffs';
@@ -74,6 +75,7 @@ export interface OriginalUiHostOptions {
   trailHistoryDelta?: boolean;
   worldPacketPool?: boolean;
   linearCatapult?: boolean;
+  leanUnitMaintenance?: boolean;
   buffDispatch?: UiBuffDispatch;
   bulletHurtIndex?: boolean;
   timedBuffsOnly?: boolean;
@@ -897,6 +899,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       case 'battle.catapult.used':
         postEvent({ name: 'linear-catapult-used' });
         return 0;
+      case 'battle.unitMaintenance.used':
+        postEvent({ name: 'unit-maintenance-used', frame: requireNumber(a, 'unit maintenance frame'),
+          summonSlots: requireNumber(b, 'summon slots') });
+        return 0;
       case 'battle.buffDispatch.used':
         if (a === 'bullet' || a === 'timed') {
           postEvent({ name: 'buff-dispatch-used', route: a, frame: requireNumber(b, 'frame') });
@@ -1511,7 +1517,9 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         await loadVerified('assets/runtime/' + path, runtimeManifest.files[path]?.sha256))));
       for (const [i, script] of scripts.entries()) {
         const path = paths[i]!;
-        const source = sourcePoseJournal ? adaptPoseJournalSource(script, path) : script;
+        // Observe the same native writes before specializing the unit step or catapult.
+        const poseSource = sourcePoseJournal ? adaptPoseJournalSource(script, path) : script;
+        const source = options.leanUnitMaintenance ? adaptBattleUnitMaintenance(poseSource, path) : poseSource;
         if (path.endsWith('/MathUtil.lua')) await engine.doString('MathUtil=(function()\n' + script + '\nend)()');
         else if (path.endsWith('/source-derived-helpers.lua')) await engine.doString('local previous = ProtoEnum\n' + script + '\nfor k,v in pairs(previous) do ProtoEnum[k]=v end');
         else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(source));
@@ -1610,6 +1618,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         session,
         type: 'ready',
         linearCatapult: options.gameplay === true && options.linearCatapult === true,
+        unitMaintenance: options.gameplay === true && options.leanUnitMaintenance === true ? 'lean' : 'original',
         buffDispatch: options.gameplay === true && options.buffDispatch === 'indexed' ? 'indexed' : 'original',
         requestId,
         entryPoint,

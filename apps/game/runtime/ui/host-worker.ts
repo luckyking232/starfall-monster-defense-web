@@ -116,6 +116,7 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         semanticDamage: message.semanticDamage === true,
         damageCommands: message.damageCommands === true,
         linearCatapult: message.linearCatapult === true,
+        leanUnitMaintenance: message.leanUnitMaintenance === true,
         buffDispatch: message.buffDispatch === 'indexed' ? 'indexed' : 'original',
         compactWorldPackets: message.compactWorldPackets === true,
         serializedVisuals: message.compactWorldPackets === true,

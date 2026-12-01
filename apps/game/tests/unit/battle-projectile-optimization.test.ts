@@ -161,6 +161,49 @@ describe('original projectile collision', () => {
     expect(compared).toBe('8;8;;8,10001;');
   });
 
+  test('updates native ranks and radius coverage after cleanup and same-length refill before the next fixed step', async () => {
+    const compared = await lua.doString(`
+      local monsters = DenseMonsters()
+      monsters[8] = Monster(8, -64, 0, 0, 20)
+      monsters[22] = Monster(22, -30, 0, 0, 20, true)
+      monsters[60] = Monster(60, 20, 0, 0, 20)
+      local actual, turns
+      turns=0
+      MakeBattle(monsters, function()
+        turns=turns+1
+        if turns==1 then
+          assert(Compare(-40, 0, 0, 12) == '22,8', 'Native order before cleanup')
+          monsters[8].needDestroy = true
+        else
+          actual = Compare(-40, 0, 0, 12)
+        end
+      end)
+      MiniGameBattleSceneMgr.UpdateProcess()
+      assert(#monsters == 79, 'Original post-projectile cleanup removed the defeated monster')
+      local replacement = MiniGameBattleSceneMgr.AddUnit({position={x=-104,y=0,z=0},
+        camp=BATTLE_CAMP_FLAG.RIGHT, radius=60})
+      table.insert(monsters, 1, replacement) -- Original AddMonster places entrants at the front before UpdateProcess.
+      assert(#monsters == 80, 'The next fixed step starts at the previous size')
+      MiniGameBattleControl.curFixedFrame=2
+      MiniGameBattleSceneMgr.UpdateProcess()
+      return actual
+    `);
+    expect(compared).toBe('22,10001');
+  });
+
+  test('retains the original scan when one monster invalidates the center grid', async () => {
+    expect(await lua.doString(`
+      local monsters = DenseMonsters()
+      monsters[5] = Monster(5, 129, 0, 0, 129)
+      MakeBattle(monsters, function()
+        local hits, exact = Compare(0, 0, 0, 1)
+        assert(hits == '5' and exact == #monsters, 'Unsupported native radius must select the original scan')
+      end)
+      MiniGameBattleSceneMgr.UpdateProcess()
+      return true
+    `)).toBe(true);
+  });
+
   test('keeps lightweight battles on the original scan', async () => {
     expect(await lua.doString(`
       local monsters = {Monster(2, 80, 0, 0, 0), Monster(1, 15, 0, 0, 0)}

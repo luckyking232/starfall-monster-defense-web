@@ -68,6 +68,7 @@ export type UiEvent =
   | { name: 'start-battle'; stageId: number; stress?: true; battleEpoch?: number }
   | { name: 'stress-loadout'; report: UiStressLoadoutReport }
   | { name: 'linear-catapult-used' }
+  | { name: 'unit-maintenance-used'; frame: number; summonSlots: number }
   | { name: 'buff-dispatch-used'; route: 'bullet' | 'timed'; frame: number }
   | { name: 'battle-close'; battleEpoch?: number }
   | ({ name: 'world'; state: import('../../src/engine/protocol').RuleState; battleEpoch?: number; stateAt?: number; eventSequence?: number } & UiWorldPublication)
@@ -104,6 +105,7 @@ export interface UiReadyMessage extends Envelope {
   type: 'ready';
   clockWake?: 'message' | 'timer';
   linearCatapult?: boolean;
+  unitMaintenance?: 'lean' | 'original';
   buffDispatch?: UiBuffDispatch;
   requestId: number;
   entryPoint: string;
@@ -222,6 +224,7 @@ export interface UiInitRequest {
   semanticDamage?: boolean;
   damageCommands?: boolean;
   linearCatapult?: boolean;
+  leanUnitMaintenance?: boolean;
   buffDispatch?: UiBuffDispatch;
   compactWorldPackets?: boolean;
   trailHistoryDelta?: boolean;

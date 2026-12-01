@@ -42,6 +42,7 @@ function options() {
     'damage-flatten': {type:'string'},
     'linear-catapult': {type:'string'},
     'buff-dispatch': {type:'string'},
+    'unit-maintenance': {type:'string'},
   } });
   if (values.help) {
     console.log([
@@ -67,6 +68,7 @@ function options() {
       '                     [--damage-flatten 0|1] (with --damage-commands 1)',
       '                     [--linear-catapult 0|1] (original or linear Feinisi target selection)',
       '                     [--buff-dispatch original|indexed] (bullet listeners and timed buff updates)',
+      '                     [--unit-maintenance original|lean] (native unit update and summon expiry)',
       '                     [--pause-samples N] (a separate input-latency run after warmup)',
       '                     [--resources] (separate heap, Wasm and resource lifecycle diagnostics)',
       '                     [--main-cpu-profile] (separate headed main-thread CPU sample after dense-tier warmup)',
@@ -136,6 +138,7 @@ function options() {
     damageFlatten: variant('damage-flatten', ['0', '1']),
     linearCatapult: variant('linear-catapult', ['0', '1']),
     buffDispatch: variant('buff-dispatch', ['original', 'indexed']),
+    unitMaintenance: variant('unit-maintenance', ['original', 'lean']),
   };
   assert(!(variants.damageSemantic === '1' && variants.damageCommands === '1'),
     'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
@@ -261,6 +264,7 @@ function installObserver({ recordPublications } = {}) {
         if (data?.protocol === protocol && data.type === 'ready') {
           observation.clockWake = data.clockWake;
           observation.linearCatapultEnabled = data.linearCatapult;
+          observation.unitMaintenanceMode = data.unitMaintenance;
           observation.buffDispatchMode = data.buffDispatch;
         }
         if (data?.type === 'settled' || data?.type === 'error') {
@@ -285,6 +289,10 @@ function installObserver({ recordPublications } = {}) {
         if (data?.type !== 'event') return;
         const event = data.event;
         if (event.name === 'linear-catapult-used') observation.linearCatapultUsed = true;
+        if (event.name === 'unit-maintenance-used' && Number.isSafeInteger(event.frame) && event.frame > 0 &&
+            Number.isSafeInteger(event.summonSlots) && event.summonSlots > 0) {
+          observation.unitMaintenanceUse ??= { frame: event.frame, summonSlots: event.summonSlots };
+        }
         if (event.name === 'buff-dispatch-used' && (event.route === 'bullet' || event.route === 'timed') &&
             Number.isSafeInteger(event.frame) && event.frame > 0) {
           observation.buffDispatchUsage[event.route] ??= event.frame;
@@ -298,6 +306,7 @@ function installObserver({ recordPublications } = {}) {
           observation.sourcePosePublications = observation.posePublications = 0;
           observation.sourceFullPublications = observation.fullPublications = 0;
           observation.trailHistory = null;
+          observation.unitMaintenanceUse = null;
           observation.pooledWorldPackets = observation.returnedWorldPackets = 0;
           observation.starts.push({ stageId: event.stageId, stress: event.stress });
           this.tracking = event.stress === true;
@@ -404,6 +413,7 @@ function observePage() {
         observation.linearCatapultEnabled === false ? '0' : undefined,
       buffDispatch: observation.buffDispatchMode === 'indexed' &&
         !(observation.buffDispatchUsage.bullet && observation.buffDispatchUsage.timed) ? 'unused' : observation.buffDispatchMode,
+      unitMaintenance: observation.unitMaintenanceMode === 'lean' && !observation.unitMaintenanceUse ? 'unused' : observation.unitMaintenanceMode,
     },
     ...observation,
   };

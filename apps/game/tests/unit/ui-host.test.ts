@@ -542,6 +542,62 @@ test('indexed buff dispatcher reports both live battle paths only after executio
   } finally { await host.dispose(); }
 }, 30000);
 
+test('unit maintenance preserves the native expiry order, revival and summon tombstones', async () => {
+  async function run(leanUnitMaintenance: boolean) {
+    const collector = new Collector();
+    const io = nodeIo(), create = io.createLuaEngine;
+    let lua!: LuaEngineLike;
+    io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+    const host = await makeHost(collector, { gameplay: true, leanUnitMaintenance, compactWorldPackets: true,
+      damageCommands: true, linearCatapult: true, buffDispatch: 'indexed', io });
+    try {
+      await host.present(851, host.session, { kind: 'start-stress' });
+      await finishIntro(collector, host);
+      await lua.doString(`
+        local scene=MiniGameBattleScene
+        local caster
+        for _,unit in ipairs(scene.cardList) do if unit.id==MINI_GAME_SPECIAL_CARD.DINA then caster=unit; break end end
+        assert(caster,'stress loadout requires Dina')
+        local function summon()
+          return MiniGameBattleSceneMgr.AddUnit({id=78000301,position=caster.position,camp=BATTLE_CAMP_FLAG.LEFT,
+            state=BATTLE_STATE_ENUM.START,summonFromUnitUid=caster.uid,summonFromUnitId=caster.id,range=40})
+        end
+        local historical,older,revived,recent=summon(),summon(),summon(),summon()
+        older.fixtureName,revived.fixtureName,recent.fixtureName,historical.fixtureName='older','revived','recent','historical'
+        older.remainTime,revived.remainTime,recent.remainTime=1,1,3
+        revived:SetState(BATTLE_STATE_ENUM.DEAD)
+        revived.waitFrameDestroy=600
+        historical:SetStateToDead()
+        historical.waitFrameDestroy=0
+        scene.cardSummonList={recent,revived,older,historical}
+        UnitExpiryTrace,UnitExpiryRevive={},revived
+        local die=MiniGameBattleAction.DealDying
+        MiniGameBattleAction.DealDying=function(unit)
+          if unit.fixtureName then UnitExpiryTrace[#UnitExpiryTrace+1]=unit.fixtureName end
+          return die(unit)
+        end
+      `);
+      const states = [];
+      for (let frame = 1; frame <= 4; frame++) {
+        if (frame === 2) await lua.doString('UnitExpiryRevive:SetState(BATTLE_STATE_ENUM.STAND)');
+        await host.present(851 + frame, host.session, { kind: 'tick', ms: 17 });
+        states.push(JSON.parse(String(await lua.doString(`
+          local slots={}
+          for i,unit in ipairs(MiniGameBattleScene.cardSummonList) do slots[i]=unit.fixtureName or unit.uid end
+          return __JsonEncode({frame=MiniGameBattleControl.curFixedFrame,slots=slots,expired=UnitExpiryTrace})
+        `))));
+      }
+      expect(collector.events().some(event => event.name === 'unit-maintenance-used')).toBe(leanUnitMaintenance);
+      return states;
+    } finally { await host.dispose(); }
+  }
+  const reference = await run(false);
+  expect(reference.map(step => step.expired)).toEqual([['older'], ['older', 'revived'], ['older', 'revived', 'recent'],
+    ['older', 'revived', 'recent']]);
+  expect(reference.at(-1)?.slots.filter((entry: unknown) => typeof entry === 'string')).toEqual(['historical']);
+  expect(await run(true)).toEqual(reference);
+}, 30000);
+
 test.each([[false,false], [true,false], [true,true]])(
   'a born-and-destroyed effect survives the compact snapshot boundary (serialized=%s, delta=%s)', async (serializedVisuals, trailHistoryDelta) => {
   const collector = new Collector();
@@ -1091,9 +1147,9 @@ test('two-step source poses publish a journal only at the intermediate boundary'
 });
 
 test.each([
-  ['reference', false], ['oracle', false], ['wire', false], ['full-wire', false],
-  ['reference', true], ['full-wire', true],
-] as const)('one-step poses preserve attached trails and full boundaries (%s, delta=%s)', async (mode, trailHistoryDelta) => {
+  ['reference', false, false], ['oracle', false, false], ['wire', false, false], ['full-wire', false, false],
+  ['reference', true, false], ['full-wire', true, false], ['full-wire', true, true],
+] as const)('one-step poses preserve attached trails and full boundaries (%s, delta=%s, lean=%s)', async (mode, trailHistoryDelta, leanUnitMaintenance) => {
   const collector = new Collector();
   const io = nodeIo(), create = io.createLuaEngine;
   let now = 0;
@@ -1103,7 +1159,7 @@ test.each([
   const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishMode: 'step-pose',
     sourcePoseJournal: mode === 'oracle', sourcePosePackets, sourceFullPackets: mode === 'full-wire',
     compactWorldPackets: true, serializedVisuals: true, trailHistoryDelta, linearCatapult: true, buffDispatch: 'indexed', damageCommands: true,
-    ruleTelemetry: true, io, monotonicNow: () => now });
+    ruleTelemetry: true, leanUnitMaintenance, io, monotonicNow: () => now });
   const decoder = sourcePosePackets ? new BattleSourcePoseDecoder() : new BattleStepPoseDecoder();
   try {
     await host.present(887, host.session, { kind: 'start-stress' });
