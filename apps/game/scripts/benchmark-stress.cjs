@@ -36,13 +36,19 @@ function options() {
     'publish-mode': {type:'string'},
     'source-pose-packets': {type:'string'},
     'source-full-packets': {type:'string'},
+    'pose-queue': {type:'string'},
     'world-packet-pool': {type:'string'},
+    'particle-age-cache': {type:'string'},
     'trail-history': {type:'string'},
     'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'}, 'damage-commands': {type:'string'},
+    'audio-impact-repeats': {type:'string'},
     'damage-flatten': {type:'string'},
     'linear-catapult': {type:'string'},
+    'annisi-center-snapshot': {type:'string'},
+    'range-geometry': {type:'string'},
     'buff-dispatch': {type:'string'},
     'unit-maintenance': {type:'string'},
+    'summon-storage': {type:'string'},
   } });
   if (values.help) {
     console.log([
@@ -59,16 +65,22 @@ function options() {
       '                     [--publish-mode full|pose|step-pose] (pose modes use the Worker clock and compact packets)',
       '                     [--source-pose-packets 0|1] (source journal for intermediate poses)',
       '                     [--source-full-packets 0|1] (also journal advancing full display frames)',
+      '                     [--pose-queue latest|two] (bounded, source-confirmed DOM frames)',
       '                     [--interpolate 0|1] (shared DOM WebGL with Worker clock and publish cap 2)',
       '                     [--render-owner main|worker] [--world-packet legacy|compact]',
       '                     [--world-api webgl|webgl2]',
       '                     [--world-packet-pool 0|1] (with --world-packet compact)',
+      '                     [--particle-age-cache 0|1] (unchanged exact ages on DOM WebGL)',
       '                     [--trail-history original|delta] (with --world-packet compact)',
       '                     [--damage-batch 0|1] [--damage-semantic 0|1] [--damage-commands 0|1]',
+      '                     [--audio-impact-repeats 0|1] (transport repeated single-sample impacts together)',
       '                     [--damage-flatten 0|1] (with --damage-commands 1)',
       '                     [--linear-catapult 0|1] (original or linear Feinisi target selection)',
+      '                     [--annisi-center-snapshot 0|1] (snapshot the original Annisi target centers)',
+      '                     [--range-geometry original|scalar] (optimize native circle and line range checks)',
       '                     [--buff-dispatch original|indexed] (bullet listeners and timed buff updates)',
       '                     [--unit-maintenance original|lean] (native unit update and summon expiry)',
+      '                     [--summon-storage strong|weak] (retire only fully destroyed summons)',
       '                     [--pause-samples N] (a separate input-latency run after warmup)',
       '                     [--resources] (separate heap, Wasm and resource lifecycle diagnostics)',
       '                     [--main-cpu-profile] (separate headed main-thread CPU sample after dense-tier warmup)',
@@ -125,20 +137,26 @@ function options() {
     publishMode: variant('publish-mode', ['full', 'pose', 'step-pose']),
     sourcePosePackets: variant('source-pose-packets', ['0', '1']),
     sourceFullPackets: variant('source-full-packets', ['0', '1']),
+    poseQueue: variant('pose-queue', ['latest', 'two']),
     interpolate: variant('interpolate', ['0', '1']),
     worldBatch: variant('world-batch', ['legacy', 'instanced']),
     renderOwner: variant('render-owner', ['main', 'worker']),
     worldPacket: variant('world-packet', ['legacy', 'compact']),
     worldApi: variant('world-api', ['webgl', 'webgl2']),
     worldPacketPool: variant('world-packet-pool', ['0', '1']),
+    particleAgeCache: variant('particle-age-cache', ['0', '1']),
     trailHistory: variant('trail-history', ['original', 'delta']),
     damageBatch: variant('damage-batch', ['0', '1']),
     damageSemantic: variant('damage-semantic', ['0', '1']),
     damageCommands: variant('damage-commands', ['0', '1']),
+    audioImpactRepeats: variant('audio-impact-repeats', ['0', '1']),
     damageFlatten: variant('damage-flatten', ['0', '1']),
     linearCatapult: variant('linear-catapult', ['0', '1']),
+    annisiCenterSnapshot: variant('annisi-center-snapshot', ['0', '1']),
+    rangeGeometry: variant('range-geometry', ['original', 'scalar']),
     buffDispatch: variant('buff-dispatch', ['original', 'indexed']),
     unitMaintenance: variant('unit-maintenance', ['original', 'lean']),
+    summonStorage: variant('summon-storage', ['strong', 'weak']),
   };
   assert(!(variants.damageSemantic === '1' && variants.damageCommands === '1'),
     'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
@@ -151,8 +169,13 @@ function options() {
     '--source-pose-packets requires the compact Worker pose path');
   assert(variants.sourceFullPackets !== '1' || variants.sourcePosePackets === '1',
     '--source-full-packets 1 requires --source-pose-packets 1');
+  assert(variants.poseQueue !== 'two' || (values.backend === 'webgl' && variants.renderOwner === undefined &&
+    variants.sourceFullPackets === '1' && variants.publishMode === 'step-pose'),
+    '--pose-queue two requires DOM WebGL with source full and per-step poses');
   assert(variants.trailHistory === undefined || variants.worldPacket === 'compact',
     '--trail-history requires --world-packet compact');
+  assert(variants.particleAgeCache !== '1' || (values.backend === 'webgl' && variants.renderOwner === undefined),
+    '--particle-age-cache 1 requires DOM WebGL');
   assert(variants.interpolate !== '1' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
     variants.publishSteps === '2' && variants.renderOwner === undefined),
   '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
@@ -208,11 +231,14 @@ function installObserver({ recordPublications } = {}) {
   const observation = {
     starts: [], closes: 0, choices: 0, hiddenTransitions: 0, scoreEvents: [], workerErrors: [],
     world: null, lastFrame: 0, maxOpponents: 0, loadout: null, battleClock: 'main', worldPacket: null,
-    pooledWorldPackets: 0, returnedWorldPackets: 0,
+    pooledWorldPackets: 0, returnedWorldPackets: 0, bufferedDraws: 0,
     publishSteps: null, publishMode: null, posePublications: 0, sourcePosePublications: 0,
     fullPublications: 0, sourceFullPublications: 0,
     trailHistory: null,
+    audioImpactBatches: 0,
+    audioImpactMessagesSaved: 0,
     buffDispatchUsage: { bullet: null, timed: null },
+    rangeGeometryUse: {},
   };
   const publications = [];
   if (recordPublications) window.builtinPublications = () => publications;
@@ -248,6 +274,10 @@ function installObserver({ recordPublications } = {}) {
   document.addEventListener('visibilitychange', () => { if (document.hidden) observation.hiddenTransitions++; });
   let lastDensityFrame = -30;
   let battleWorker;
+  let activeEpoch;
+  window.addEventListener('starfall:world-submit', ({ detail }) => {
+    if (detail.bufferedPose && detail.battleEpoch === activeEpoch) observation.bufferedDraws++;
+  });
   window.addEventListener('starfall:compact-world', ({ detail }) => battleWorker?.observeWorld(detail, 'compact'));
   const NativeWorker = window.Worker;
   window.Worker = class extends NativeWorker {
@@ -264,7 +294,10 @@ function installObserver({ recordPublications } = {}) {
         if (data?.protocol === protocol && data.type === 'ready') {
           observation.clockWake = data.clockWake;
           observation.linearCatapultEnabled = data.linearCatapult;
+          observation.annisiCenterSnapshotEnabled = data.annisiCenterSnapshot;
+          observation.rangeGeometryMode = data.rangeGeometry;
           observation.unitMaintenanceMode = data.unitMaintenance;
+          observation.summonStorageMode = data.summonStorage;
           observation.buffDispatchMode = data.buffDispatch;
         }
         if (data?.type === 'settled' || data?.type === 'error') {
@@ -282,6 +315,10 @@ function installObserver({ recordPublications } = {}) {
         if (data?.type === 'open' && data.window === 'MiniGameSkillChoiceWindow') observation.choices++;
         if (data?.type === 'error') observation.workerErrors.push({ code: data.code, message: data.message });
         if (data?.type === 'world-packet' && Number.isSafeInteger(data.leaseId)) observation.pooledWorldPackets++;
+        if (data?.type === 'audio-impact-repeats' && this.tracking) {
+          observation.audioImpactBatches++;
+          observation.audioImpactMessagesSaved += data.hits.length - 1;
+        }
         if (data?.type === 'visual-packet' && this.tracking && !observation.trailHistory) {
           if (data.rows.includes('["trail-delta",')) observation.trailHistory = 'delta';
           else if (data.rows.includes('["trail-frame",')) observation.trailHistory = 'original';
@@ -289,9 +326,16 @@ function installObserver({ recordPublications } = {}) {
         if (data?.type !== 'event') return;
         const event = data.event;
         if (event.name === 'linear-catapult-used') observation.linearCatapultUsed = true;
+        if (event.name === 'annisi-center-snapshot-used') observation.annisiCenterSnapshotUsed = event.centers;
+        if (event.name === 'range-geometry-used' && (event.route === 'circle' || event.route === 'rect') && Number.isSafeInteger(event.frame)) {
+          observation.rangeGeometryUse[event.route] ??= { frame: event.frame };
+        }
         if (event.name === 'unit-maintenance-used' && Number.isSafeInteger(event.frame) && event.frame > 0 &&
             Number.isSafeInteger(event.summonSlots) && event.summonSlots > 0) {
           observation.unitMaintenanceUse ??= { frame: event.frame, summonSlots: event.summonSlots };
+        }
+        if (event.name === 'summon-storage-used' && Number.isSafeInteger(event.frame) && event.frame >= 0 && Number.isSafeInteger(event.uid)) {
+          observation.summonStorageUse ??= { frame: event.frame, uid: event.uid };
         }
         if (event.name === 'buff-dispatch-used' && (event.route === 'bullet' || event.route === 'timed') &&
             Number.isSafeInteger(event.frame) && event.frame > 0) {
@@ -299,6 +343,8 @@ function installObserver({ recordPublications } = {}) {
         }
         if (event.name === 'start-battle') {
           battleWorker = this;
+          activeEpoch = event.battleEpoch;
+          observation.bufferedDraws = 0;
           observation.battleClock = 'main';
           observation.worldPacket = null;
           observation.publishSteps = null;
@@ -306,7 +352,10 @@ function installObserver({ recordPublications } = {}) {
           observation.sourcePosePublications = observation.posePublications = 0;
           observation.sourceFullPublications = observation.fullPublications = 0;
           observation.trailHistory = null;
+          observation.audioImpactBatches = observation.audioImpactMessagesSaved = 0;
           observation.unitMaintenanceUse = null;
+          observation.summonStorageUse = null;
+          observation.rangeGeometryUse = {};
           observation.pooledWorldPackets = observation.returnedWorldPackets = 0;
           observation.starts.push({ stageId: event.stageId, stress: event.stress });
           this.tracking = event.stress === true;
@@ -395,14 +444,17 @@ function observePage() {
     canvas: canvas && { renderer: canvas.dataset.renderer, width: canvas.width, height: canvas.height },
     actualVariants: {
       renderer: canvas?.dataset.renderer, worldApi: canvas?.dataset.worldApi, worldBatch: canvas?.dataset.effectBatching,
+      particleAgeCache: canvas?.dataset.particleAgeCache,
       renderOwner: canvas ? canvas.dataset.renderOwner ?? 'dom-main' : undefined, worldTransport: canvas?.dataset.worldTransport,
       battleClock: observation.battleClock, worldPacket: observation.worldPacket,
       trailHistory: observation.trailHistory,
+      audioImpactRepeats: observation.audioImpactBatches ? '1' : '0',
       clockWake: observation.clockWake,
       publishSteps: observation.publishSteps,
       sourcePosePackets: observation.sourcePosePublications === 0 ? '0' :
         observation.sourcePosePublications === observation.posePublications ? '1' : 'mixed',
       sourceFullPackets: observation.sourceFullPublications > 0 ? '1' : '0',
+      poseQueue: observation.bufferedDraws ? 'two' : 'latest',
       publishMode: ['pose', 'step-pose'].includes(observation.publishMode) && !observation.posePublications ?
         `${observation.publishMode}-unused` : observation.publishMode,
       interpolate: canvas ? canvas.dataset.interpolate ?? '0' : undefined,
@@ -411,9 +463,14 @@ function observePage() {
       damageFlatten: fgui?.dataset.damageFlatten,
       linearCatapult: observation.linearCatapultEnabled === true ? (observation.linearCatapultUsed ? '1' : 'unused') :
         observation.linearCatapultEnabled === false ? '0' : undefined,
+      annisiCenterSnapshot: observation.annisiCenterSnapshotEnabled === true ? (observation.annisiCenterSnapshotUsed ? '1' : 'unused') :
+        observation.annisiCenterSnapshotEnabled === false ? '0' : undefined,
+      rangeGeometry: observation.rangeGeometryMode === 'scalar' &&
+        !(observation.rangeGeometryUse.circle && observation.rangeGeometryUse.rect) ? 'unused' : observation.rangeGeometryMode,
       buffDispatch: observation.buffDispatchMode === 'indexed' &&
         !(observation.buffDispatchUsage.bullet && observation.buffDispatchUsage.timed) ? 'unused' : observation.buffDispatchMode,
       unitMaintenance: observation.unitMaintenanceMode === 'lean' && !observation.unitMaintenanceUse ? 'unused' : observation.unitMaintenanceMode,
+      summonStorage: observation.summonStorageMode === 'weak' && !observation.summonStorageUse ? 'unused' : observation.summonStorageMode,
     },
     ...observation,
   };

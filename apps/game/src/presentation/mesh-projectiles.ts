@@ -3,6 +3,7 @@ import { GlContextLost, GlContextRecovery } from './gl-context';
 import type { NativeModel } from './native-world';
 import type { Point3 } from './orthographic';
 import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample, type ParticleSpawnCache } from './particle-sampling';
+import { ParticleAgeCache } from './particle-age-cache';
 import { assetUrl } from '../platform/assets';
 import type { EffectHistoryFrame } from './offscreen-battle-channel';
 
@@ -221,6 +222,7 @@ export class MeshProjectiles {
   private readonly worldPoses = new Map<number, CachedWorldPose>();
   private readonly draws: Layer[] = [];
   private readonly live = new Set<number>();
+  private readonly ageSamples: ParticleAgeCache | undefined;
   private requested: ProjectileRequest | undefined;
   private rebuilding: Promise<void> | undefined;
   private restorationFailure: {reason: unknown} | undefined;
@@ -250,9 +252,10 @@ export class MeshProjectiles {
   constructor(width: number, height: number, private readonly group: 'battle' | 'loading',
     private readonly callbacks: {restored?: () => void; fail: (reason: unknown) => void},
     private readonly canvas: HTMLCanvasElement | OffscreenCanvas = document.createElement('canvas'),
-    private readonly batchEffects = false, private readonly preferWebGL2 = false) {
+    private readonly batchEffects = false, private readonly preferWebGL2 = false, shareParticleAges = false) {
     this.canvas.width = width;
     this.canvas.height = height;
+    this.ageSamples = shareParticleAges ? new ParticleAgeCache() : undefined;
     this.graphics = projectileGraphics(canvas, batchEffects, preferWebGL2);
     this.recovery = new GlContextRecovery(canvas, this.renderer.gl, () => this.renderer.invalidate(), this.restore);
   }
@@ -454,7 +457,9 @@ export class MeshProjectiles {
           command(layer.mesh, layer.material, world, layer.color);
           continue;
         }
-        const samples = particleSamples(emitter, layer.color, age, model.instance ?? 0, index, world.spawns);
+        const instance = model.instance ?? 0;
+        const samples = this.ageSamples ? this.ageSamples.sample(layer, emitter, layer.color, age, instance, index, world.spawns) :
+          particleSamples(emitter, layer.color, age, instance, index, world.spawns);
         for (const sample of samples) {
           if (!sample.size.every(value => value > 0) || !sample.color[3]) continue;
           const old = emitter.world ? positionBehind(history, sample.emittedAt) : model.position;
@@ -506,6 +511,7 @@ export class MeshProjectiles {
 
   clearStage(): void {
     this.requested = undefined;
+    this.ageSamples?.clear();
     this.history.clear();
     this.worldPoses.clear();
     this.live.clear();
@@ -515,6 +521,7 @@ export class MeshProjectiles {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.ageSamples?.clear();
     this.worldPoses.clear();
     this.recovery.dispose();
     this.renderer.dispose();

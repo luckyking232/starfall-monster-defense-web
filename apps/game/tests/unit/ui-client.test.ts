@@ -137,6 +137,27 @@ describe('OriginalUiClient', () => {
     await client.dispose();
   });
 
+  test('expands repeated audio into the exact original listener order and ignores old sessions', async () => {
+    const client=new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
+    await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});
+    const worker=FakeWorker.instances[0]!;
+    const heard:UiHostMessage[]=[];
+    client.onMessage(message=>heard.push(message));
+    const env={protocol:UI_PROTOCOL,session:SESSION} as const;
+    const repeat={...env,type:'audio-impact-repeats',frame:24,path:'cue_hit',hits:[[12,17],[13]]} as const;
+    worker.emit({...repeat,session:'expired'});
+    worker.emit({...env,type:'event',event:{name:'audio-play',kind:'sfx',id:11,frame:24,path:'cue_hit'}});
+    worker.emit(repeat);
+    worker.emit({...env,type:'event',event:{name:'audio-stop',id:11}});
+    expect(heard).toStrictEqual([
+      {...env,type:'event',event:{name:'audio-play',kind:'sfx',id:11,frame:24,path:'cue_hit'}},
+      {...env,type:'event',event:{name:'audio-play',kind:'sfx',id:12,emitter:17,frame:24,path:'cue_hit'}},
+      {...env,type:'event',event:{name:'audio-play',kind:'sfx',id:13,frame:24,path:'cue_hit'}},
+      {...env,type:'event',event:{name:'audio-stop',id:11}},
+    ]);
+    await client.dispose();
+  });
+
   test('a new battle starts with an independent delta history and rejects stale rows', async () => {
     const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
     await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});

@@ -152,6 +152,14 @@ export class OriginalUiClient {
       }
     }
     if (this.session && message.session && message.session !== this.session) return;
+    if (message.type === 'audio-impact-repeats') {
+      const { protocol,session,battleEpoch,frame,path } = message;
+      for (const [id,emitter] of message.hits) {
+        this.receive({protocol,session,type:'event',...(battleEpoch !== undefined && {battleEpoch}),
+          event:{name:'audio-play',kind:'sfx',id,path,frame,...(emitter !== undefined && {emitter})}});
+      }
+      return;
+    }
     if (message.type === 'visual-packet') {
       if (message.battleEpoch !== this.activeBattleEpoch) return;
       const events = (this.visualJournal ??= new BattleVisualJournal()).readPacket(message.rows, message.visualSequence);
@@ -281,11 +289,15 @@ export class OriginalUiClient {
       damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('damageCommands') === '1'),
       linearCatapult: query?.get('linearCatapult') === '1',
+      annisiCenterSnapshot: query?.get('annisiCenterSnapshot') === '1',
+      scalarRangeGeometry: query?.get('rangeGeometry') === 'scalar',
       leanUnitMaintenance: query?.get('unitMaintenance') === 'lean',
+      weakSummonStorage: query?.get('summonStorage') === 'weak',
       buffDispatch: query?.get('buffDispatch') === 'indexed' ? 'indexed' : 'original',
       compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
       trailHistoryDelta: query?.get('trailHistory') === 'delta',
+      audioImpactRepeats: query?.get('audioImpactRepeats') === '1',
       worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacketPool') === '1'),
       activityStartStamp: options.activityStartStamp,

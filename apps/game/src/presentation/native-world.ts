@@ -133,7 +133,9 @@ export class NativeBattlefield {
   constructor(private readonly parent: HTMLElement | undefined, merged: boolean,
     private readonly callbacks: {restored: () => void; fail: (reason: unknown) => void},
     private readonly surface?: OffscreenCanvas, batchEffects?: boolean,
-    private readonly preferWebGL2 = new URLSearchParams(location.search).get('worldApi') === 'webgl2') {
+    private readonly preferWebGL2 = new URLSearchParams(location.search).get('worldApi') === 'webgl2',
+    private readonly shareParticleAges = !surface && merged && typeof location !== 'undefined' &&
+      new URLSearchParams(location.search).get('particleAgeCache') === '1') {
     this.batchEffects = batchEffects ?? (merged && new URLSearchParams(location.search).get('worldBatch') !== '0');
     this.ready = this.prepareRenderer(merged);
     if (surface) void this.ready.catch(callbacks.fail);
@@ -192,6 +194,7 @@ export class NativeBattlefield {
       canvas.setAttribute('aria-label','战场画面');
       canvas.dataset['renderer'] = merged ? 'webgl' : 'canvas';
       canvas.dataset['effectBatching'] = 'legacy';
+      canvas.dataset['particleAgeCache'] = merged && this.shareParticleAges ? '1' : '0';
     }
     this.canvas = canvas;
     try {
@@ -201,7 +204,7 @@ export class NativeBattlefield {
         this.context = context;
       }
       this.effects = new MeshProjectiles(canvas.width, canvas.height, 'battle', this.callbacks,
-        merged ? canvas : undefined, merged && this.batchEffects, merged && this.preferWebGL2);
+        merged ? canvas : undefined, merged && this.batchEffects, merged && this.preferWebGL2, merged && this.shareParticleAges);
       if (isDomCanvas(canvas)) this.parent?.replaceChildren(canvas);
     } catch (error) {
       this.disposeGraphics();

@@ -12,6 +12,7 @@ import {
   type UiHostIo,
 } from '../../runtime/ui/host';
 import { UI_PRELUDE_LUA } from '../../runtime/ui/prelude';
+import { AudioImpactTransport } from '../../runtime/ui/audio-impact-transport';
 import { STRESS_LOADOUT_LUA } from '../../runtime/ui/stress-loadout';
 import { stressMonsterTarget } from '../../src/content/stress-stage';
 import type { RuleState } from '../../src/engine/protocol';
@@ -135,6 +136,47 @@ async function makeHost(collector: Collector, overrides: Partial<Parameters<type
   await host.init(1);
   return host;
 }
+
+test('ordinary Lua fixed steps flush repeated impacts with telemetry off and preserve native sound IDs', async () => {
+  const collector=new Collector();
+  const transport=new AudioImpactTransport(collector.post);
+  const io=nodeIo(), create=io.createLuaEngine;
+  let lua!:LuaEngineLike;
+  let flushed=0;
+  io.createLuaEngine=async (vendor,wasm)=>lua=await create(vendor,wasm);
+  const host=await makeHost(collector,{gameplay:true,ruleTelemetry:false,io,
+    postMessage:(message,transfers)=>transport.send(message,transfers),
+    flushAudioImpacts:()=>{flushed++;transport.flush();}});
+  try {
+    await host.click(81,host.session,pathOf(collector.lastOpen('Activity17MiniGame2MainWindow').tree,'Main','StartBtn').id);
+    const chooser=pathOf(collector.lastOpen('Activity17MiniGameChoice2Window').tree,'Main','TipsList');
+    await host.click(82,host.session,child(collector.lastListItems(chooser.id)[0]!,'Tips1Btn').id);
+    await finishIntro(collector,host);
+    expect(collector.events().some(event=>event.name==='start-battle' && !event.stress)).toBe(true);
+    await lua.doString(`
+      TestImpactIds={}
+      UpdateManager.AddFixedUpdateHandler(function()
+        MiniGameBattleControl.curFixedFrame=MiniGameBattleControl.curFixedFrame+1
+        local path='event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000104_hit'
+        for i=1,3 do
+          local id=SoundUtil.PlaySfxInBattle(path,nil,{instance=20+i})
+          TestImpactIds[#TestImpactIds+1]=id
+        end
+      end)
+    `);
+    const before=collector.messages.length, startingFlush=flushed;
+    await host.present(83,host.session,{kind:'tick',ms:70});
+    type Impact = Extract<UiEvent,{name:'audio-play'}> | Extract<UiHostMessage,{type:'audio-impact-repeats'}>;
+    const impacts=collector.messages.slice(before).flatMap<Impact>(message=>message.type==='audio-impact-repeats' ? [message] :
+      message.type==='event' && message.event.name==='audio-play' ? [message.event] : []);
+    expect(impacts.map(row=>row.frame)).toEqual([1,1,2,2]);
+    expect(impacts[1]).toMatchObject({type:'audio-impact-repeats',hits:[[expect.any(Number),22],[expect.any(Number),23]]});
+    const ids=impacts.flatMap(row=>'hits' in row ? row.hits.map(hit=>hit[0]) : [row.id]);
+    expect(ids).toEqual(JSON.parse(String(await lua.doString('return __JsonEncode(TestImpactIds)'))));
+    expect(flushed-startingFlush).toBe(2);
+    expect(collector.events().some(event=>event.name==='rule-steps')).toBe(false);
+  } finally { await host.dispose(); }
+},15000);
 
 test.each([false, true])('reports installed and exercised linear catapult separately (%s)', async linearCatapult => {
   const collector = new Collector();
@@ -543,12 +585,12 @@ test('indexed buff dispatcher reports both live battle paths only after executio
 }, 30000);
 
 test('unit maintenance preserves the native expiry order, revival and summon tombstones', async () => {
-  async function run(leanUnitMaintenance: boolean) {
+  async function run(leanUnitMaintenance: boolean, weakSummonStorage = false) {
     const collector = new Collector();
     const io = nodeIo(), create = io.createLuaEngine;
     let lua!: LuaEngineLike;
     io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
-    const host = await makeHost(collector, { gameplay: true, leanUnitMaintenance, compactWorldPackets: true,
+    const host = await makeHost(collector, { gameplay: true, leanUnitMaintenance, weakSummonStorage, compactWorldPackets: true,
       damageCommands: true, linearCatapult: true, buffDispatch: 'indexed', io });
     try {
       await host.present(851, host.session, { kind: 'start-stress' });
@@ -562,15 +604,23 @@ test('unit maintenance preserves the native expiry order, revival and summon tom
           return MiniGameBattleSceneMgr.AddUnit({id=78000301,position=caster.position,camp=BATTLE_CAMP_FLAG.LEFT,
             state=BATTLE_STATE_ENUM.START,summonFromUnitUid=caster.uid,summonFromUnitId=caster.id,range=40})
         end
-        local historical,older,revived,recent=summon(),summon(),summon(),summon()
-        older.fixtureName,revived.fixtureName,recent.fixtureName,historical.fixtureName='older','revived','recent','historical'
+        local historical,held,older,revived,recent=summon(),summon(),summon(),summon(),summon()
+        older.fixtureName,revived.fixtureName,recent.fixtureName,historical.fixtureName,held.fixtureName='older','revived','recent','historical','held'
         older.remainTime,revived.remainTime,recent.remainTime=1,1,3
         revived:SetState(BATTLE_STATE_ENUM.DEAD)
         revived.waitFrameDestroy=600
         historical:SetStateToDead()
         historical.waitFrameDestroy=0
-        scene.cardSummonList={recent,revived,older,historical}
-        UnitExpiryTrace,UnitExpiryRevive={},revived
+        held:SetStateToDead()
+        held.waitFrameDestroy=0
+        scene.cardSummonList={}
+        local function insert(unit)
+          if __WebAddSummonSlot then __WebAddSummonSlot(unit)
+          else table.insert(scene.cardSummonList,1,unit) end
+        end
+        for _,unit in ipairs({historical,held,older,revived,recent}) do insert(unit) end
+        UnitExpiryTrace,UnitExpiryRevive,UnitExpiryHeld={},revived,held
+        UnitExpiryHistoricalUid=historical.uid
         local die=MiniGameBattleAction.DealDying
         MiniGameBattleAction.DealDying=function(unit)
           if unit.fixtureName then UnitExpiryTrace[#UnitExpiryTrace+1]=unit.fixtureName end
@@ -579,23 +629,46 @@ test('unit maintenance preserves the native expiry order, revival and summon tom
       `);
       const states = [];
       for (let frame = 1; frame <= 4; frame++) {
-        if (frame === 2) await lua.doString('UnitExpiryRevive:SetState(BATTLE_STATE_ENUM.STAND)');
+        if (frame === 2) {
+          await lua.doString(`
+            UnitExpiryRevive:SetState(BATTLE_STATE_ENUM.STAND)
+            UnitExpiryHeld:Init()
+            UnitExpiryHeld.remainTime=1
+            UnitExpiryHeld:Update()
+            UnitExpiryHeld=nil
+          `);
+          await lua.doString("collectgarbage('collect'); collectgarbage('collect')");
+        }
         await host.present(851 + frame, host.session, { kind: 'tick', ms: 17 });
         states.push(JSON.parse(String(await lua.doString(`
           local slots={}
-          for i,unit in ipairs(MiniGameBattleScene.cardSummonList) do slots[i]=unit.fixtureName or unit.uid end
+          local list=MiniGameBattleScene.cardSummonList
+          for i=1,#list do
+            if __WebResolveSummonSlot then
+              local unit,uid=__WebResolveSummonSlot(list,i,true)
+              slots[i]=unit and (unit.fixtureName or unit.uid) or uid==UnitExpiryHistoricalUid and 'historical' or false
+            else
+              local unit=list[i]
+              slots[i]=unit.fixtureName or unit.uid or false
+            end
+          end
           return __JsonEncode({frame=MiniGameBattleControl.curFixedFrame,slots=slots,expired=UnitExpiryTrace})
         `))));
       }
       expect(collector.events().some(event => event.name === 'unit-maintenance-used')).toBe(leanUnitMaintenance);
-      return states;
+      expect(collector.events().some(event => event.name === 'summon-storage-used')).toBe(weakSummonStorage);
+      const events = collector.events().filter(event => event.name.startsWith('audio-') || event.name === 'visual-history');
+      const damage = collector.byType('ops').flatMap(message => message.damage ? [Array.from(message.damage)] : []);
+      const world = collector.byType('world-packet').map(packet => createHash('sha256').update(new Uint8Array(packet.packet)).digest('hex'));
+      return { states, events, damage, world };
     } finally { await host.dispose(); }
   }
   const reference = await run(false);
-  expect(reference.map(step => step.expired)).toEqual([['older'], ['older', 'revived'], ['older', 'revived', 'recent'],
-    ['older', 'revived', 'recent']]);
-  expect(reference.at(-1)?.slots.filter((entry: unknown) => typeof entry === 'string')).toEqual(['historical']);
+  expect(reference.states.map(step => step.expired)).toEqual([['older'], ['older', 'held', 'revived'], ['older', 'held', 'revived', 'recent'],
+    ['older', 'held', 'revived', 'recent']]);
+  expect(reference.states.at(-1)?.slots.filter((entry: unknown) => typeof entry === 'string')).toEqual(['historical']);
   expect(await run(true)).toEqual(reference);
+  expect(await run(true, true)).toEqual(reference);
 }, 30000);
 
 test.each([[false,false], [true,false], [true,true]])(
@@ -1125,6 +1198,25 @@ test('source poses normalize the original Lua clock across exact ties', () => {
   expect(normalizeSourcePoseClock(-0)).toBe(0);
 });
 
+test('the enabled Annisi center snapshot runs in the original opening stress step', async () => {
+  let now = 0;
+  const collector = new Collector();
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 4, publishMode: 'step-pose',
+    sourcePosePackets: true, sourceFullPackets: true, compactWorldPackets: true, serializedVisuals: true,
+    trailHistoryDelta: true, annisiCenterSnapshot: true, leanUnitMaintenance: true, linearCatapult: true,
+    buffDispatch: 'indexed', monotonicNow: () => now });
+  try {
+    await host.present(887, host.session, { kind: 'start-stress' });
+    await host.present(888, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    now = 1000 / 30;
+    while (await host.advanceBattle()) { /* Drain the bounded original slice. */ }
+    const witnesses = collector.events().filter(event => event.name === 'annisi-center-snapshot-used');
+    expect(witnesses).toHaveLength(1);
+    expect(witnesses[0]!.centers).toBeGreaterThan(0);
+  } finally { await host.dispose(); }
+});
+
 test('two-step source poses publish a journal only at the intermediate boundary', async () => {
   const collector = new Collector();
   let now = 0;
@@ -1147,9 +1239,9 @@ test('two-step source poses publish a journal only at the intermediate boundary'
 });
 
 test.each([
-  ['reference', false, false], ['oracle', false, false], ['wire', false, false], ['full-wire', false, false],
-  ['reference', true, false], ['full-wire', true, false], ['full-wire', true, true],
-] as const)('one-step poses preserve attached trails and full boundaries (%s, delta=%s, lean=%s)', async (mode, trailHistoryDelta, leanUnitMaintenance) => {
+  ['reference', false, false, false], ['oracle', false, false, false], ['wire', false, false, false], ['full-wire', false, false, false],
+  ['reference', true, false, false], ['full-wire', true, false, false], ['full-wire', true, true, false], ['full-wire', true, true, true],
+] as const)('one-step poses preserve attached trails and full boundaries (%s, delta=%s, lean=%s, weak=%s)', async (mode, trailHistoryDelta, leanUnitMaintenance, weakSummonStorage) => {
   const collector = new Collector();
   const io = nodeIo(), create = io.createLuaEngine;
   let now = 0;
@@ -1159,7 +1251,7 @@ test.each([
   const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishMode: 'step-pose',
     sourcePoseJournal: mode === 'oracle', sourcePosePackets, sourceFullPackets: mode === 'full-wire',
     compactWorldPackets: true, serializedVisuals: true, trailHistoryDelta, linearCatapult: true, buffDispatch: 'indexed', damageCommands: true,
-    ruleTelemetry: true, leanUnitMaintenance, io, monotonicNow: () => now });
+    ruleTelemetry: true, leanUnitMaintenance, weakSummonStorage, io, monotonicNow: () => now });
   const decoder = sourcePosePackets ? new BattleSourcePoseDecoder() : new BattleStepPoseDecoder();
   try {
     await host.present(887, host.session, { kind: 'start-stress' });

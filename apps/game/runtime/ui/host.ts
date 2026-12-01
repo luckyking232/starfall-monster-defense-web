@@ -12,7 +12,10 @@ import { BATTLE_BASE, BATTLE_COMBAT, BATTLE_PLATFORM } from './battle';
 import { STRESS_ARENA_LUA } from './stress-arena';
 import { adaptFeinisiCatapult, BATTLE_PROJECTILE_OPTIMIZATION, REPORT_LINEAR_CATAPULT_USE } from './battle-projectile-optimization';
 import { BATTLE_UNIT_OPTIMIZATION } from './battle-unit-optimization';
+import { adaptAnnisiCenterSnapshot } from './battle-annisi-center-snapshot';
+import { BATTLE_RANGE_GEOMETRY_LUA } from './battle-range-geometry';
 import { adaptBattleUnitMaintenance } from './battle-unit-maintenance';
+import { adaptBattleSummonStorage, BATTLE_SUMMON_STORAGE_LUA } from './battle-summon-storage';
 import { BATTLE_UNIT_HP_LISTENERS } from './battle-unit-hp-listeners';
 import { BATTLE_BULLET_HURT_LISTENERS, REPORT_BULLET_HURT_USE } from './battle-bullet-hurt-listeners';
 import { adaptTimedBattleBuffs } from './battle-timed-buffs';
@@ -61,6 +64,7 @@ export interface OriginalUiHostOptions {
   allUnlocked?: boolean;
   gameplay?: boolean;
   ruleTelemetry?: boolean;
+  flushAudioImpacts?: () => void;
   workerBattleClock?: boolean;
   publishSteps?: BattlePublishSteps;
   publishMode?: BattlePublishMode;
@@ -75,7 +79,10 @@ export interface OriginalUiHostOptions {
   trailHistoryDelta?: boolean;
   worldPacketPool?: boolean;
   linearCatapult?: boolean;
+  annisiCenterSnapshot?: boolean;
+  scalarRangeGeometry?: boolean;
   leanUnitMaintenance?: boolean;
+  weakSummonStorage?: boolean;
   buffDispatch?: UiBuffDispatch;
   bulletHurtIndex?: boolean;
   timedBuffsOnly?: boolean;
@@ -407,6 +414,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let lastControlBoundary: { at: number; step: number } | undefined;
   let hidden = false;
   let eventSequence = 0;
+  let annisiCenterSnapshotUsed = false;
   let visualSequence = 0;
 
   function post(message: UiHostMessage, transfer?: Transferable[]): void {
@@ -903,6 +911,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         postEvent({ name: 'unit-maintenance-used', frame: requireNumber(a, 'unit maintenance frame'),
           summonSlots: requireNumber(b, 'summon slots') });
         return 0;
+      case 'battle.summonStorage.used':
+        postEvent({ name: 'summon-storage-used', frame: requireNumber(a, 'summon retirement frame'),
+          uid: requireNumber(b, 'retired summon UID') });
+        return 0;
       case 'battle.buffDispatch.used':
         if (a === 'bullet' || a === 'timed') {
           postEvent({ name: 'buff-dispatch-used', route: a, frame: requireNumber(b, 'frame') });
@@ -959,8 +971,19 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         }
         return 0;
       }
+      case 'battle.annisiCenterSnapshot':
+        if (!annisiCenterSnapshotUsed && Number(a) > 0) {
+          annisiCenterSnapshotUsed = true;
+          options.postMessage({ protocol: UI_PROTOCOL, session, type: 'event',
+            event: { name: 'annisi-center-snapshot-used', centers: Number(a) } });
+        }
+        return 0;
+      case 'battle.rangeGeometryUsed':
+        if (a === 'circle' || a === 'rect') postEvent({ name: 'range-geometry-used', route: a, frame: requireNumber(b, 'range geometry frame') });
+        return 0;
       case 'battle.ruleStep':
         ruleTelemetry?.completed(requireNumber(a, 'frame'));
+        options.flushAudioImpacts?.();
         return 0;
       case 'battle.stepPoseStart': return performance.now();
       case 'battle.stepPose':
@@ -1366,6 +1389,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         battleUsedDebug = false;
         advanceChooserAfterBattle = false;
         if (sequencedWorld) ++battleEpoch;
+        annisiCenterSnapshotUsed = false;
         visualSequence = 0;
         if (workerClock) {
           nextBattleTick = monotonicNow();
@@ -1515,14 +1539,18 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       beginBatch(60,72,paths.length,'正在校验战斗规则');
       const scripts = await Promise.all(paths.map(async (path) => decoder.decode(
         await loadVerified('assets/runtime/' + path, runtimeManifest.files[path]?.sha256))));
+      if (options.weakSummonStorage) await engine.doString(BATTLE_SUMMON_STORAGE_LUA);
       for (const [i, script] of scripts.entries()) {
         const path = paths[i]!;
         // Observe the same native writes before specializing the unit step or catapult.
         const poseSource = sourcePoseJournal ? adaptPoseJournalSource(script, path) : script;
-        const source = options.leanUnitMaintenance ? adaptBattleUnitMaintenance(poseSource, path) : poseSource;
+        const maintenanceSource = options.leanUnitMaintenance ? adaptBattleUnitMaintenance(poseSource, path) : poseSource;
+        const source = options.weakSummonStorage ? adaptBattleSummonStorage(maintenanceSource, path, options.leanUnitMaintenance === true) :
+          maintenanceSource;
         if (path.endsWith('/MathUtil.lua')) await engine.doString('MathUtil=(function()\n' + script + '\nend)()');
         else if (path.endsWith('/source-derived-helpers.lua')) await engine.doString('local previous = ProtoEnum\n' + script + '\nfor k,v in pairs(previous) do ProtoEnum[k]=v end');
         else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(source));
+        else if (options.annisiCenterSnapshot && path.endsWith('/MiniGameBattleAction.lua')) await engine.doString(adaptAnnisiCenterSnapshot(source));
         else if ((options.timedBuffsOnly || options.buffDispatch === 'indexed') && path.endsWith('/MiniGameBattleBuffMgr.lua')) {
           await engine.doString(adaptTimedBattleBuffs(script, options.buffDispatch === 'indexed'));
         }
@@ -1530,6 +1558,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       }
       await engine.doString(UI_TIMERS_LUA);
       engine.global.set('__WebRuleTelemetry', options.ruleTelemetry === true);
+      engine.global.set('__WebFlushAudioImpacts', options.flushAudioImpacts !== undefined);
       engine.global.set('__WebTrailHistoryDelta', options.compactWorldPackets === true &&
         options.serializedVisuals === true && options.trailHistoryDelta === true);
       engine.global.set('__WebWorkerBattleClock', options.workerBattleClock === true);
@@ -1546,6 +1575,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       await engine.doString(BATTLE_PROJECTILE_OPTIMIZATION);
       if (options.linearCatapult) await engine.doString(REPORT_LINEAR_CATAPULT_USE);
       await engine.doString(BATTLE_UNIT_OPTIMIZATION);
+      if (options.scalarRangeGeometry) await engine.doString(BATTLE_RANGE_GEOMETRY_LUA);
       await engine.doString(BATTLE_UNIT_HP_LISTENERS);
       if (options.bulletHurtIndex || options.buffDispatch === 'indexed') await engine.doString(BATTLE_BULLET_HURT_LISTENERS);
       if (options.buffDispatch === 'indexed') await engine.doString(REPORT_BULLET_HURT_USE);
@@ -1618,7 +1648,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         session,
         type: 'ready',
         linearCatapult: options.gameplay === true && options.linearCatapult === true,
+        annisiCenterSnapshot: options.gameplay === true && options.annisiCenterSnapshot === true,
+        rangeGeometry: options.gameplay === true && options.scalarRangeGeometry === true ? 'scalar' : 'original',
         unitMaintenance: options.gameplay === true && options.leanUnitMaintenance === true ? 'lean' : 'original',
+        summonStorage: options.gameplay === true && options.weakSummonStorage === true ? 'weak' : 'strong',
         buffDispatch: options.gameplay === true && options.buffDispatch === 'indexed' ? 'indexed' : 'original',
         requestId,
         entryPoint,

@@ -1,6 +1,7 @@
 import { createOriginalUiHost, type OriginalUiHost } from './host';
 import { UI_PROTOCOL, type UiClientRequest, type UiHostMessage } from './protocol';
 import { MessageWake } from './worker-wake';
+import { AudioImpactTransport } from './audio-impact-transport';
 
 const scope = self as unknown as {
   location: Location;
@@ -14,6 +15,17 @@ let battleTimer: ReturnType<typeof setTimeout> | undefined;
 let dueWake: MessageWake | undefined;
 let advancingBattle = false;
 let battleFailed = false;
+let audioImpacts: AudioImpactTransport | undefined;
+
+function postDirect(message: UiHostMessage, transfer?: Transferable[]): void {
+  if (transfer) scope.postMessage(message,transfer);
+  else scope.postMessage(message);
+}
+
+function post(message: UiHostMessage, transfer?: Transferable[]): void {
+  if (audioImpacts) audioImpacts.send(message,transfer);
+  else postDirect(message,transfer);
+}
 
 function scheduleBattle(): void {
   const delay = battleFailed ? null : host?.battleTickDelay() ?? null;
@@ -44,8 +56,11 @@ function scheduleBattle(): void {
 
 function enqueue(run: () => Promise<void>): void {
   serial = serial.then(run).catch((error) => {
-    scope.postMessage(errorMessage(error));
-  }).then(scheduleBattle);
+    post(errorMessage(error));
+  }).then(() => {
+    audioImpacts?.flush();
+    scheduleBattle();
+  });
 }
 
 function errorMessage(error: unknown, requestId?: number): UiHostMessage {
@@ -77,6 +92,8 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         await host.dispose();
         host = null;
       }
+      audioImpacts?.flush();
+      audioImpacts = undefined;
       if (!validStamp(message.activityStartStamp)) {
         const error = new Error('activityStartStamp (seconds) must be provided by the caller') as Error & { code?: string };
         error.code = 'bad-time';
@@ -94,12 +111,14 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         error.code = 'runtime-origin';
         throw error;
       }
+      const impactTransport = message.audioImpactRepeats ? new AudioImpactTransport(postDirect) : undefined;
+      audioImpacts = impactTransport;
       host = createOriginalUiHost({
         postMessage: (outgoing, transfer) => {
-          if (outgoing.type === 'ready') scope.postMessage({...outgoing,clockWake:dueWake ? 'message' : 'timer'});
-          else if (transfer) scope.postMessage(outgoing, transfer);
-          else scope.postMessage(outgoing);
+          if (outgoing.type === 'ready') post({...outgoing,clockWake:dueWake ? 'message' : 'timer'});
+          else post(outgoing, transfer);
         },
+        ...(impactTransport && {flushAudioImpacts:() => impactTransport.flush()}),
         runtimeBase: base.href,
         activityStartStamp: message.activityStartStamp,
         serverNowStamp: message.serverNowStamp,
@@ -116,7 +135,10 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         semanticDamage: message.semanticDamage === true,
         damageCommands: message.damageCommands === true,
         linearCatapult: message.linearCatapult === true,
+        annisiCenterSnapshot: message.annisiCenterSnapshot === true,
+        scalarRangeGeometry: message.scalarRangeGeometry === true,
         leanUnitMaintenance: message.leanUnitMaintenance === true,
+        weakSummonStorage: message.weakSummonStorage === true,
         buffDispatch: message.buffDispatch === 'indexed' ? 'indexed' : 'original',
         compactWorldPackets: message.compactWorldPackets === true,
         serializedVisuals: message.compactWorldPackets === true,
@@ -154,15 +176,17 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         await host.dispose(requestId);
         host = null;
       } else {
-        scope.postMessage({ protocol: UI_PROTOCOL, session: '', type: 'disposed', requestId });
+        post({ protocol: UI_PROTOCOL, session: '', type: 'disposed', requestId });
       }
+      audioImpacts?.flush();
+      audioImpacts = undefined;
       return;
     }
     const error = new Error(`Unknown request: ${String(type)}`) as Error & { code?: string };
     error.code = 'bad-action';
     throw error;
   } catch (error) {
-    scope.postMessage(errorMessage(error, requestId));
+    post(errorMessage(error, requestId));
   }
 }
 

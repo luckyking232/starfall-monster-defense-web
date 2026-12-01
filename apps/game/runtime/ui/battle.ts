@@ -250,6 +250,7 @@ WindowMsgEnum.MiniGameBattleUIWindow={E_MSG_UPDATE_PER_FRAME=1,E_MSG_CHANGE_WAVE
 local fixed,display,accumulator
 local pendingGameMs,stepBudget,foregroundScale,uiMs,uiScale
 local measureRules=__WebRuleTelemetry
+local flushAudioImpacts=__WebFlushAudioImpacts
 local clockInWorker=__WebWorkerBattleClock
 UpdateManager={
   AddFixedUpdateHandler=function(callback)
@@ -623,7 +624,7 @@ function __WebBattleTick(milliseconds)
       local previousFrame=publishStepPose and fixedFrame()
       accumulator=accumulator-step
       fixed()
-      if measureRules then __HostCall('battle.ruleStep',fixedFrame()) end
+      if measureRules or flushAudioImpacts then __HostCall('battle.ruleStep',fixedFrame()) end
       local positions=compactWorld and sampleTrails()
       advanced=advanced+1
       if fixed and not MiniGameBattleControl.isPause and accumulator+0.000001>=step then

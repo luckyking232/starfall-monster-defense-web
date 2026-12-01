@@ -5,6 +5,7 @@ import { installViewportTracking } from './platform/viewport';
 import { NativeBattlefield } from './presentation/native-world';
 import { createBattlefield, type Battlefield } from './presentation/offscreen-world';
 import { battlePosePair, sampleBattlePose, type BattlePosePair, type PublishedBattlePose } from './presentation/battle-interpolation';
+import { ConfirmedPoseQueue } from './presentation/confirmed-pose-queue';
 import { WorldFrameTime } from './presentation/world-frame-time';
 import { ForegroundClock } from './platform/foreground-clock';
 import { StressSession } from './presentation/stress-session';
@@ -67,7 +68,17 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   const options = new URLSearchParams(location.search);
   const normalRenderer = options.get('world') === 'webgl' ? 'webgl' : 'canvas';
   const workerBattleClock = options.get('battleClock') === 'worker';
+  const timeQueuedDraws = options.has('poseQueue') && options.get('ruleTelemetry') === '1';
   const interpolate = workerBattleClock && options.get('publishSteps') === '2' && options.get('interpolate') === '1';
+  const confirmedPoses = workerBattleClock && options.get('poseQueue') === 'two' &&
+    options.get('publishMode') === 'step-pose' && options.get('sourceFullPackets') === '1' &&
+    !options.has('renderOwner') ? new ConfirmedPoseQueue<RuleState>() : undefined;
+  if (confirmedPoses) {
+    const invalidate = () => confirmedPoses.clear();
+    document.addEventListener('pointerdown', invalidate, true);
+    document.addEventListener('keydown', invalidate, true);
+    worldLayer.addEventListener('webglcontextlost', invalidate, true);
+  }
   let worldRenderer = normalRenderer;
   let economy = false;
   let generation = 0;
@@ -160,6 +171,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     const windows = [...view.runtime.views];
     const previousKey = activeKey;
     activeKey = view.runtime.topWindow ?? '';
+    if (previousKey !== activeKey) confirmedPoses?.clear();
     const loadingVisible = view.runtime.views.has('BattleLoadingWindow');
     loading.show(loadingVisible);
     battleWait.nativeVisible(loadingVisible);
@@ -202,7 +214,8 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     }
   }
   interface DisplayMetadata { displaySampleId: number; displayFrame: number; poseAt: number; interpolationDelayMs: number }
-  function recordWorld(state: RuleState, submittedAt: number, display?: DisplayMetadata): void {
+  interface DrawTrace { bufferedPose?: true; drawStartedAt?: number }
+  function recordWorld(state: RuleState, submittedAt: number, display?: DisplayMetadata | DrawTrace): void {
     if (!running || stopped || document.hidden || modalOpen) return;
     drewWorld = true;
     const now = submittedAt - performance.timeOrigin;
@@ -233,9 +246,10 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     if (worldFrame || (!pendingWorld && !continuePose) || !running || stopped || document.hidden || modalOpen) return;
     worldFrame = requestAnimationFrame(() => {
       worldFrame = 0;
-      const state = pendingWorld ?? (continuePose ? latestWorld : undefined);
+      const earlier = confirmedPoses?.takeEarlier(pendingWorld, performance.timeOrigin + performance.now());
+      const state = earlier ?? pendingWorld ?? (continuePose ? latestWorld : undefined);
       const hasPublication = !!pendingWorld;
-      pendingWorld = undefined;
+      if (!earlier) pendingWorld = undefined;
       continuePose = false;
       if (!state || !running || stopped || document.hidden || modalOpen) return;
       try {
@@ -244,6 +258,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
         const surface = worldLayer.firstElementChild as HTMLCanvasElement | null;
         const canInterpolate = interpolate && surface?.dataset['renderer'] === 'webgl' && !world?.asynchronous &&
           measured?.event.publishSteps === 2 && measured.event.stateAt !== undefined && markerId !== undefined;
+        const drawStartedAt = timeQueuedDraws && !canInterpolate ? performance.timeOrigin + performance.now() : undefined;
         if (canInterpolate) {
           if (surface.dataset['interpolate'] !== '1') surface.dataset['interpolate'] = '1';
           const instant = performance.timeOrigin + performance.now();
@@ -256,6 +271,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
           if (!hasPublication && repeated) return;
           const id = repeated ? previous.id : ++displaySampleId;
           if (world?.render(sample?.state ?? state, id, state)) {
+            if (!sample && measured.event.battleEpoch !== undefined) confirmedPoses?.markDrawn(state, measured.event.battleEpoch);
             lastDisplay = { authoritativeId: markerId, frame, id };
             recordWorld(state, performance.timeOrigin + performance.now(), {
               displaySampleId:id, displayFrame:frame, poseAt:sample?.poseAt ?? measured.event.stateAt!,
@@ -264,7 +280,13 @@ async function bootstrap(root: HTMLElement): Promise<void> {
             continuePose = !!sample;
             if (continuePose) scheduleWorldFrame();
           }
-        } else if (world?.render(state, markerId)) recordWorld(state, performance.timeOrigin + performance.now());
+        } else if (world?.render(state, markerId)) {
+          if (measured?.event.battleEpoch !== undefined) confirmedPoses?.markDrawn(state, measured.event.battleEpoch);
+          if (earlier && surface && surface.dataset['poseQueue'] !== 'two') surface.dataset['poseQueue'] = 'two';
+          const trace: DrawTrace | undefined = drawStartedAt === undefined && !earlier ? undefined :
+            { ...(drawStartedAt !== undefined && { drawStartedAt }), ...(earlier && { bufferedPose: true }) };
+          recordWorld(state, performance.timeOrigin + performance.now(), trace);
+        }
         else if (!world?.asynchronous) {
           drewWorld = false;
           if (state.paused) frameTime.reset();
@@ -273,13 +295,16 @@ async function bootstrap(root: HTMLElement): Promise<void> {
         }
       }
       catch (error) { fail(error); }
+      if (earlier) scheduleWorldFrame();
     });
   }
   function redrawWorld(): void {
+    confirmedPoses?.clear();
     pendingWorld ??= latestWorld;
     scheduleWorldFrame();
   }
   function stopWorldFrame(): void {
+    confirmedPoses?.clear();
     publishedPose = posePair = undefined;
     continuePose = false;
     drewWorld = false;
@@ -370,6 +395,17 @@ async function bootstrap(root: HTMLElement): Promise<void> {
         continuePose = false;
       }
       if (!event.packetKind) view.setTransitionTimeScale(event.state.paused ? 0 : event.state.speedIndex ?? 1);
+      if (confirmedPoses) {
+        const surface = worldLayer.firstElementChild as HTMLCanvasElement | null;
+        // Uninstrumented compact packets stamp stateAt at publication in the rule Worker.
+        const sentAt = event.publishedAt ?? event.stateAt;
+        if (running && !stopped && !document.hidden && !modalOpen && activeKey === 'MiniGameBattleUIWindow' &&
+          nativeTimeScale === 2 && event.state.speedIndex === 2 && !event.state.paused && !event.state.choice &&
+          !event.state.terminal && event.packetKind === 'source-journal' && event.battleEpoch !== undefined &&
+          sentAt !== undefined && surface?.dataset['renderer'] === 'webgl' && !world?.asynchronous) {
+          confirmedPoses.receive(event.state, event.battleEpoch, sentAt, performance.timeOrigin + performance.now());
+        } else confirmedPoses.clear();
+      }
       if (pendingWorld && pendingWorld !== event.state) world?.remember?.(pendingWorld);
       pendingWorld = latestWorld = event.state;
       scheduleWorldFrame();
@@ -453,8 +489,10 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   // The original Lua opens BattleLoadingWindow in UILayer.Loading, above the HUD.
   view.runtime.setWindowLayer('BattleLoadingWindow', 1);
   client.onMessage((message) => {
+    if (message.type === 'event' && message.event.name === 'rule-control') confirmedPoses?.observeControl(message.event);
     if (message.type === 'event' && message.event.name === 'battle-clock') {
       const { at, timeScale } = message.event;
+      if (timeScale !== nativeTimeScale) confirmedPoses?.clear();
       nativeTimeScale = timeScale;
       if (timeScale !== 2) {
         publishedPose = posePair = undefined;
@@ -470,6 +508,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     if (message.type === 'ops' && activeKey === 'Activity17MiniGameChoice2Window' &&
         message.ops.some(op => op.op === 'list-items')) void view.idle().then(syncEndlessRecords).catch(fail);
     if (message.type !== 'open' && message.type !== 'close') return;
+    confirmedPoses?.clear();
     void view.idle().then(syncLayers).catch(fail);
   });
   function syncWorkerEnvironment(): void {

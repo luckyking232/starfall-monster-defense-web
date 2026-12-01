@@ -68,7 +68,10 @@ export type UiEvent =
   | { name: 'start-battle'; stageId: number; stress?: true; battleEpoch?: number }
   | { name: 'stress-loadout'; report: UiStressLoadoutReport }
   | { name: 'linear-catapult-used' }
+  | { name: 'annisi-center-snapshot-used'; centers: number }
+  | { name: 'range-geometry-used'; route: 'circle' | 'rect'; frame: number }
   | { name: 'unit-maintenance-used'; frame: number; summonSlots: number }
+  | { name: 'summon-storage-used'; frame: number; uid: number }
   | { name: 'buff-dispatch-used'; route: 'bullet' | 'timed'; frame: number }
   | { name: 'battle-close'; battleEpoch?: number }
   | ({ name: 'world'; state: import('../../src/engine/protocol').RuleState; battleEpoch?: number; stateAt?: number; eventSequence?: number } & UiWorldPublication)
@@ -105,7 +108,10 @@ export interface UiReadyMessage extends Envelope {
   type: 'ready';
   clockWake?: 'message' | 'timer';
   linearCatapult?: boolean;
+  annisiCenterSnapshot?: boolean;
+  rangeGeometry?: 'original' | 'scalar';
   unitMaintenance?: 'lean' | 'original';
+  summonStorage?: 'strong' | 'weak';
   buffDispatch?: UiBuffDispatch;
   requestId: number;
   entryPoint: string;
@@ -134,6 +140,13 @@ export interface UiCloseMessage extends Envelope {
 export interface UiEventMessage extends Envelope {
   type: 'event';
   event: UiEvent;
+}
+
+export interface UiAudioImpactRepeatsMessage extends Envelope {
+  type: 'audio-impact-repeats';
+  path: string;
+  frame: number;
+  hits: readonly (readonly [id: number, emitter?: number])[];
 }
 
 export interface UiVisualPacketMessage extends Envelope {
@@ -197,6 +210,7 @@ export type UiHostMessage =
   | UiOpsMessage
   | UiCloseMessage
   | UiEventMessage
+  | UiAudioImpactRepeatsMessage
   | UiVisualPacketMessage
   | UiWorldPacketMessage
   | UiSettledMessage
@@ -223,8 +237,12 @@ export interface UiInitRequest {
   sourceFullPackets?: boolean;
   semanticDamage?: boolean;
   damageCommands?: boolean;
+  audioImpactRepeats?: boolean;
   linearCatapult?: boolean;
+  annisiCenterSnapshot?: boolean;
+  scalarRangeGeometry?: boolean;
   leanUnitMaintenance?: boolean;
+  weakSummonStorage?: boolean;
   buffDispatch?: UiBuffDispatch;
   compactWorldPackets?: boolean;
   trailHistoryDelta?: boolean;
