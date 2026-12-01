@@ -26,7 +26,7 @@ type TrailAddition = [instance: number, path: string, bornFrame: number, sampleV
 type TrailChange = [instance: number, sampleVisible: boolean, x: number, y: number, z: number];
 type TrailAge = [elapsedSteps: number, seconds: number];
 type TrailDelta = [kind: 'trail-delta', frame: number, sequence: number, removed: number[],
-  changed: (TrailAddition | TrailChange)[], ages: TrailAge[]];
+  changed: (TrailAddition | TrailChange)[], ages: TrailAge[], checkpoint?: true];
 
 type VisualRow =
   | [kind: 'effect-begin' | 'effect-end', frame: number, sequence: number, instance: number, model: WireModel | false]
@@ -39,7 +39,12 @@ export class BattleTrailDeltaDecoder {
   private readonly ages = new Map<number, number>();
   private orderedInstances: number[] = [];
 
-  decode([, frame, sequence, removed, changes, ages]: TrailDelta): BattleVisualEvent {
+  decode([, frame, sequence, removed, changes, ages, checkpoint]: TrailDelta): BattleVisualEvent {
+    if (checkpoint) {
+      this.active.clear();
+      this.ages.clear();
+      this.orderedInstances = [];
+    }
     for (const [elapsedSteps, seconds] of ages) this.ages.set(elapsedSteps, seconds);
     let membershipChanged = removed.length > 0;
     for (const instance of removed) {
@@ -92,7 +97,7 @@ const cursors = new WeakMap<RuleState, { journal: BattleVisualJournal; sequence:
 export class BattleVisualJournal {
   private readonly pending: BattleVisualEvent[] = [];
   private readonly trailDelta = new BattleTrailDeltaDecoder();
-  private sequence = 0;
+  constructor(private sequence = 0) {}
 
   readPacket(raw: string, through: number): BattleVisualEvent[] {
     const rows = JSON.parse(raw) as VisualRow[];

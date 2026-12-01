@@ -8,17 +8,21 @@ import { adaptPoseJournalSource, BATTLE_POSE_JOURNAL_LUA } from './battle-pose-j
 import { BATTLE_SOURCE_POSE_WIRE_LUA } from './battle-source-pose-wire';
 import { BattlePacketPool } from './battle-packet-pool';
 import { readBattleVisualEvents } from './battle-visual-history';
+import { DirectBattleSource, DirectVisualTape, readDirectHeader, sameDirectBattle, type DirectBattleKey, type DirectToRules } from './direct-battle-port';
 import { BATTLE_BASE, BATTLE_COMBAT, BATTLE_PLATFORM } from './battle';
 import { STRESS_ARENA_LUA } from './stress-arena';
 import { adaptFeinisiCatapult, BATTLE_PROJECTILE_OPTIMIZATION, REPORT_LINEAR_CATAPULT_USE } from './battle-projectile-optimization';
 import { BATTLE_UNIT_OPTIMIZATION } from './battle-unit-optimization';
 import { adaptAnnisiCenterSnapshot } from './battle-annisi-center-snapshot';
+import { adaptBuffTargetUidSnapshot } from './battle-buff-target-uid';
 import { BATTLE_RANGE_GEOMETRY_LUA } from './battle-range-geometry';
 import { adaptBattleUnitMaintenance } from './battle-unit-maintenance';
+import { adaptEmptyTargetClear, supportsEmptyTargetClear } from './battle-empty-target-clear';
 import { adaptBattleSummonStorage, BATTLE_SUMMON_STORAGE_LUA } from './battle-summon-storage';
 import { BATTLE_UNIT_HP_LISTENERS } from './battle-unit-hp-listeners';
 import { BATTLE_BULLET_HURT_LISTENERS, REPORT_BULLET_HURT_USE } from './battle-bullet-hurt-listeners';
 import { adaptTimedBattleBuffs } from './battle-timed-buffs';
+import { adaptLinkedBuffLedger, adaptNativeBuffLedgerRegistration } from './battle-buff-ledger';
 import { STRESS_LOADOUT_LUA } from './stress-loadout';
 import { UI_TIMERS_LUA } from './timers';
 import { STAGES } from '../../src/content/stages';
@@ -80,12 +84,16 @@ export interface OriginalUiHostOptions {
   worldPacketPool?: boolean;
   linearCatapult?: boolean;
   annisiCenterSnapshot?: boolean;
+  buffTargetUidSnapshot?: boolean;
   scalarRangeGeometry?: boolean;
   leanUnitMaintenance?: boolean;
+  emptyTargetClear?: boolean;
   weakSummonStorage?: boolean;
   buffDispatch?: UiBuffDispatch;
   bulletHurtIndex?: boolean;
   timedBuffsOnly?: boolean;
+  linkedBuffLedger?: boolean;
+  directBattleRender?: boolean;
   monotonicNow?: () => number;
   io?: UiHostIo;
 }
@@ -98,6 +106,8 @@ export interface OriginalUiHost {
   battleTickDelay(): number | null;
   advanceBattle(): Promise<boolean>;
   returnWorldPacket(requestSession: string, leaseId: number, packet: ArrayBuffer): boolean;
+  bindDirectRender(key: DirectBattleKey, port: MessagePort, submitSeed: number): void;
+  unbindDirectRender(key: DirectBattleKey): void;
   runBattleControl(requestId: number, battleEpoch: number | undefined, control: UiBattleControl, run: () => Promise<void>): Promise<void>;
   dispose(requestId?: number): Promise<void>;
 }
@@ -384,6 +394,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let tickSlice: ((ms: number, stepBudget: number, resume: boolean, timeScale?: number, uiMs?: number, uiScale?: number,
     controlBoundary?: boolean) => string) | undefined;
   let battleFrame: (() => number) | undefined;
+  let collectBattleWorld: (() => string) | undefined;
+  let resetDirectSource: (() => void) | undefined;
   const preferences = new Map<string, number>();
   let nextSound = 0;
   let activeStage: number | null = null;
@@ -398,6 +410,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     (options.publishMode === 'step-pose' && publishSteps === 4)) ? options.publishMode : 'full';
   const workerClock = options.workerBattleClock ? new WorkerBattleClock(publishSteps, publishMode) : undefined;
   const stepPoses = workerClock?.publishMode === 'step-pose';
+  const timedBuffs = options.timedBuffsOnly === true || options.buffDispatch === 'indexed';
+  const linkedBuffLedger = timedBuffs && options.linkedBuffLedger === true;
   const sourcePoseDirect = (stepPoses || workerClock?.publishMode === 'pose') && options.sourcePosePackets === true;
   const sourceFullDirect = sourcePoseDirect && options.sourceFullPackets === true;
   const sourcePoseJournal = sourcePoseDirect || (stepPoses && options.sourcePoseJournal === true);
@@ -415,7 +429,18 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   let hidden = false;
   let eventSequence = 0;
   let annisiCenterSnapshotUsed = false;
+  let emptyTargetClear = false;
   let visualSequence = 0;
+  const canDirectRender = Boolean(options.directBattleRender && workerClock?.publishMode === 'step-pose' &&
+    sourceFullDirect && options.compactWorldPackets && options.serializedVisuals && options.trailHistoryDelta);
+  let direct: DirectBattleSource | undefined;
+  let directRouting = false;
+  let directLastFrame = -1;
+  let directSubmitId = 0;
+  let directOwnerReturns = 0;
+  let directTrailDelta = false;
+  let sourceJournalStarted = false;
+  const directVisuals = canDirectRender ? new DirectVisualTape() : undefined;
 
   function post(message: UiHostMessage, transfer?: Transferable[]): void {
     if (ruleTelemetry || options.compactWorldPackets) ++eventSequence;
@@ -430,8 +455,18 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     return { ...(workerClock && { publishSteps: workerClock.publishSteps, publishMode: workerClock.publishMode, publicationKind }),
       ...(ruleTelemetry && { publishedAt: performance.timeOrigin + performance.now() }) };
   }
+  function resumeSharedVisuals(): void {
+    if (!directRouting || !directVisuals) return;
+    directRouting = false;
+    postEvent({ name:'visual-history-reset', battleEpoch, baseSequence:directVisuals.baseSequence });
+    for (const { rows,visualSequence } of directVisuals.packets()) {
+      post({ protocol:UI_PROTOCOL, session, type:'visual-packet', battleEpoch, visualSequence, rows });
+    }
+  }
+
   function publishPackedWorld(kind: 'full' | 'pose', packetKind?: 'source-journal' | 'step-pose',
     captureStartedAt?: number, sourceStartedAt?: number): void {
+    if (packetKind === 'source-journal') sourceJournalStarted = true;
     const copyStartedAt = captureStartedAt === undefined ? undefined : performance.now();
     const loan = packetPool ? copyRawBattlePacket(lua!.global, source => packetPool.copy(source)) : undefined;
     const packet = loan?.packet ?? takeBattlePacket(lua!.global);
@@ -439,12 +474,33 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       bytes: loan?.bytes ?? packet.byteLength, captureMs: copyStartedAt - captureStartedAt, copyMs: performance.now() - copyStartedAt,
       ...(sourceStartedAt !== undefined && { sourceMs: copyStartedAt - sourceStartedAt }),
     };
-    options.postMessage({ protocol: UI_PROTOCOL, session, type: 'world-packet', packet,
+    const delivery = {
       battleEpoch, eventSequence: ++eventSequence, visualSequence,
       ...(loan?.leaseId !== undefined && { leaseId: loan.leaseId, packetBytes: loan.bytes }),
-      ...(packetKind && { packetKind }), ...(stepPoseCost && { stepPoseCost }),
+      ...(stepPoseCost && { stepPoseCost }),
       ...publication(kind),
-      stateAt: ruleTelemetry?.stateAt ?? performance.timeOrigin + monotonicNow() }, [packet]);
+      stateAt: ruleTelemetry?.stateAt ?? performance.timeOrigin + monotonicNow(),
+    };
+    if (directRouting) {
+      if (direct?.active && packetKind !== 'step-pose') {
+        const header = readDirectHeader(packet,loan?.bytes,packetKind === 'source-journal');
+        const wireBytes = loan?.bytes ?? packet.byteLength;
+        if (header.frame !== directLastFrame) directSubmitId++;
+        directLastFrame = header.frame;
+        const offered = direct.offer({ ...delivery, ...(packetKind && {packetKind}), id:delivery.eventSequence,
+          submitId:directSubmitId, frame:header.frame, packet });
+        if (offered) {
+          if (ruleTelemetry || !packetKind) postEvent({ name:'world-direct-published', ...header, ...delivery, ...(packetKind && {packetKind}),
+            wireBytes, trailDelta:directTrailDelta, pooled:loan?.leaseId !== undefined, ownerReturns:directOwnerReturns, ...direct.statistics });
+          return;
+        }
+      }
+      // When the route fails, the main decoder has no base for any queued deltas.
+      // Its unbind request replays the visual tape and starts a new journal chain.
+      if (loan?.leaseId !== undefined) packetPool?.release(loan.leaseId,packet);
+      return;
+    }
+    options.postMessage({ protocol:UI_PROTOCOL, session, type:'world-packet', packet, ...delivery, ...(packetKind && {packetKind}) }, [packet]);
   }
   function publishWorld(raw: string): void {
     ruleTelemetry?.flush();
@@ -462,6 +518,9 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     }) });
   }
   function closeBattleClock(): void {
+    direct?.close();
+    direct = undefined;
+    directRouting = false;
     workerClock?.start(monotonicNow());
     unfinishedBattleTick = false;
     ruleTelemetry?.close();
@@ -978,8 +1037,22 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
             event: { name: 'annisi-center-snapshot-used', centers: Number(a) } });
         }
         return 0;
+      case 'battle.buffTargetUidSnapshot.used':
+        if ((a === 78040521 || a === 78040522) && typeof b === 'number' && b > 0) {
+          postEvent({ name: 'buff-target-uid-snapshot-used', buffId: a, targetCount: b });
+        }
+        return 0;
+      case 'battle.emptyTargetClear.used':
+        options.postMessage({ protocol: UI_PROTOCOL, session, type: 'event', event: { name: 'empty-target-clear-used',
+          frame: requireNumber(a, 'target clear frame'), units: requireNumber(b, 'target clear units') } });
+        return 0;
       case 'battle.rangeGeometryUsed':
         if (a === 'circle' || a === 'rect') postEvent({ name: 'range-geometry-used', route: a, frame: requireNumber(b, 'range geometry frame') });
+        return 0;
+      case 'battle.buffLedgerUsed':
+        if (a === 'remove' || a === 'snapshot' || a === 'fallback') {
+          postEvent({ name: 'buff-ledger-used', route: a, frame: requireNumber(b, 'buff ledger frame') });
+        }
         return 0;
       case 'battle.ruleStep':
         ruleTelemetry?.completed(requireNumber(a, 'frame'));
@@ -995,7 +1068,13 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         if (options.serializedVisuals) {
           visualSequence = requireNumber(b, 'visual history sequence');
           // The Lua producer already encoded these rows. Expand them once at the consumer.
-          post({ protocol: UI_PROTOCOL, session, type: 'visual-packet', battleEpoch, visualSequence, rows: String(a) });
+          const rows = String(a);
+          if (directVisuals) directVisuals.append({rows,visualSequence},requireNumber(d,'visual frame'),typeof c === 'number' ? c : undefined);
+          if (directRouting) {
+            directTrailDelta ||= rows.includes('["trail-delta",');
+            direct?.visualPacket(rows,visualSequence);
+          }
+          else post({ protocol:UI_PROTOCOL, session, type:'visual-packet', battleEpoch, visualSequence, rows });
           return 0;
         }
         const events = readBattleVisualEvents(String(a));
@@ -1391,6 +1470,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         if (sequencedWorld) ++battleEpoch;
         annisiCenterSnapshotUsed = false;
         visualSequence = 0;
+        directVisuals?.reset();
+        sourceJournalStarted = false;
         if (workerClock) {
           nextBattleTick = monotonicNow();
           unfinishedBattleTick = false;
@@ -1539,28 +1620,36 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       beginBatch(60,72,paths.length,'正在校验战斗规则');
       const scripts = await Promise.all(paths.map(async (path) => decoder.decode(
         await loadVerified('assets/runtime/' + path, runtimeManifest.files[path]?.sha256))));
+      emptyTargetClear = options.emptyTargetClear === true && supportsEmptyTargetClear(paths, scripts);
       if (options.weakSummonStorage) await engine.doString(BATTLE_SUMMON_STORAGE_LUA);
       for (const [i, script] of scripts.entries()) {
         const path = paths[i]!;
         // Observe the same native writes before specializing the unit step or catapult.
         const poseSource = sourcePoseJournal ? adaptPoseJournalSource(script, path) : script;
         const maintenanceSource = options.leanUnitMaintenance ? adaptBattleUnitMaintenance(poseSource, path) : poseSource;
-        const source = options.weakSummonStorage ? adaptBattleSummonStorage(maintenanceSource, path, options.leanUnitMaintenance === true) :
+        const summonSource = options.weakSummonStorage ? adaptBattleSummonStorage(maintenanceSource, path, options.leanUnitMaintenance === true) :
           maintenanceSource;
+        const source = emptyTargetClear ? adaptEmptyTargetClear(summonSource, path) : summonSource;
         if (path.endsWith('/MathUtil.lua')) await engine.doString('MathUtil=(function()\n' + script + '\nend)()');
         else if (path.endsWith('/source-derived-helpers.lua')) await engine.doString('local previous = ProtoEnum\n' + script + '\nfor k,v in pairs(previous) do ProtoEnum[k]=v end');
         else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(source));
         else if (options.annisiCenterSnapshot && path.endsWith('/MiniGameBattleAction.lua')) await engine.doString(adaptAnnisiCenterSnapshot(source));
-        else if ((options.timedBuffsOnly || options.buffDispatch === 'indexed') && path.endsWith('/MiniGameBattleBuffMgr.lua')) {
-          await engine.doString(adaptTimedBattleBuffs(script, options.buffDispatch === 'indexed'));
+        else if ((timedBuffs || options.buffTargetUidSnapshot) && path.endsWith('/MiniGameBattleBuffMgr.lua')) {
+          const scheduled = timedBuffs ? adaptTimedBattleBuffs(script, options.buffDispatch === 'indexed') : source;
+          const ledger = timedBuffs && linkedBuffLedger ? adaptLinkedBuffLedger(scheduled) : scheduled;
+          await engine.doString(options.buffTargetUidSnapshot ? adaptBuffTargetUidSnapshot(ledger) : ledger);
+        } else if (linkedBuffLedger && path.endsWith('/MiniGameBattleBuff.lua')) {
+          await engine.doString(adaptNativeBuffLedgerRegistration(source));
         }
         else await engine.doString(source);
       }
+      if (options.buffTargetUidSnapshot) await engine.doString('__WebBindBuffTargetUidSnapshot()');
       await engine.doString(UI_TIMERS_LUA);
       engine.global.set('__WebRuleTelemetry', options.ruleTelemetry === true);
       engine.global.set('__WebFlushAudioImpacts', options.flushAudioImpacts !== undefined);
       engine.global.set('__WebTrailHistoryDelta', options.compactWorldPackets === true &&
         options.serializedVisuals === true && options.trailHistoryDelta === true);
+      if (canDirectRender) engine.global.set('__WebDirectTrailRecovery', true);
       engine.global.set('__WebWorkerBattleClock', options.workerBattleClock === true);
       if (workerClock?.publishMode === 'pose') engine.global.set('__WebPublishIntermediatePose', true);
       if (workerClock?.publishMode === 'step-pose') engine.global.set('__WebPublishStepPose', true);
@@ -1585,6 +1674,10 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       tickBattle = engine.global.get('__WebBattleTick') as (ms: number) => string;
       tickSlice = engine.global.get('__WebBattleSlice') as NonNullable<typeof tickSlice>;
       if (workerClock) battleFrame = engine.global.get('__WebBattleFrame') as NonNullable<typeof battleFrame>;
+      if (canDirectRender) {
+        collectBattleWorld = engine.global.get('__WebCollectBattleWorld') as NonNullable<typeof collectBattleWorld>;
+        resetDirectSource = engine.global.get('__WebResetDirectSource') as NonNullable<typeof resetDirectSource>;
+      }
     }
     const bind = lua.global.get('__HostBindActivity');
     if (typeof bind !== 'function') fail('host-prelude', '__HostBindActivity missing');
@@ -1597,6 +1690,49 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
 
   return {
     session,
+
+    bindDirectRender(key, port, submitSeed): void {
+      if (!directVisuals || disposed || key.session !== session || key.epoch !== battleEpoch || key.stageId !== activeStage || direct || sourceJournalStarted) {
+        port.close();
+        return;
+      }
+      directLastFrame = -1;
+      directSubmitId = submitSeed;
+      directOwnerReturns = 0;
+      directTrailDelta = false;
+      const base = directVisuals.baseSequence;
+      const binding = new DirectBattleSource(key, (message, transfer = []) => port.postMessage(message, transfer),
+        (id, packet, returnedByOwner) => {
+          if (packetPool?.release(id, packet) && returnedByOwner && direct === binding) directOwnerReturns++;
+        },
+        reason => { if (direct === binding) postEvent({ name:'direct-render-fallback', key, reason }); }, () => {
+          if (direct !== binding) return;
+          if (sourceJournalStarted || base !== directVisuals.baseSequence) {
+            binding.close();
+            postEvent({ name:'direct-render-fallback', key, reason:'Direct owner missed the start of the source journal' });
+            return;
+          }
+          directRouting = true;
+          for (const packet of directVisuals.packets(base)) binding.visualPacket(packet.rows,packet.visualSequence);
+          postEvent({ name:'direct-render-ready', key });
+        }, () => { binding.disconnect(); port.close(); }, id => packetPool?.abandon(id),true);
+      direct = binding;
+      port.onmessage = ({data}: MessageEvent<DirectToRules>) => { if (data?.key) binding.receive(data); };
+      port.onmessageerror = () => binding.receive({ kind:'fault', key, reason:'Direct renderer message was unreadable' });
+      port.addEventListener('close', () => binding.disconnect());
+      binding.start(base);
+    },
+
+    unbindDirectRender(key): void {
+      if (!direct || !sameDirectBattle(direct.key, key)) return;
+      direct.close();
+      direct = undefined;
+      if (directRouting && collectBattleWorld && activeStage === key.stageId && battleEpoch === key.epoch) {
+        resumeSharedVisuals();
+        resetDirectSource?.();
+        publishWorld(collectBattleWorld());
+      }
+    },
 
     returnWorldPacket(requestSession, leaseId, packet): boolean {
       return !disposed && requestSession === session && packetPool?.release(leaseId, packet) === true;
@@ -1628,6 +1764,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       const applied = incomingEpoch === battleEpoch;
       const priorBoundary = lastControlBoundary;
       if (applied) {
+        if (control === 'click' || control === 'environment' || control === 'debug-level') direct?.boundary();
         if (sourceFullDirect && (control === 'click' || control === 'environment' || control === 'debug-level')) {
           sourceFullControlBoundary = true;
         }
@@ -1649,8 +1786,11 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         type: 'ready',
         linearCatapult: options.gameplay === true && options.linearCatapult === true,
         annisiCenterSnapshot: options.gameplay === true && options.annisiCenterSnapshot === true,
+        buffTargetUidSnapshot: options.gameplay === true && options.buffTargetUidSnapshot === true,
         rangeGeometry: options.gameplay === true && options.scalarRangeGeometry === true ? 'scalar' : 'original',
+        buffLedger: options.gameplay === true && linkedBuffLedger ? 'linked' : 'original',
         unitMaintenance: options.gameplay === true && options.leanUnitMaintenance === true ? 'lean' : 'original',
+        emptyTargetClear,
         summonStorage: options.gameplay === true && options.weakSummonStorage === true ? 'weak' : 'strong',
         buffDispatch: options.gameplay === true && options.buffDispatch === 'indexed' ? 'indexed' : 'original',
         requestId,
@@ -1844,6 +1984,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         return;
       }
       disposed = true;
+      direct?.close();
+      direct = undefined;
       ruleTelemetry?.close();
       tasks.length = 0;
       hurtStacks.clear();

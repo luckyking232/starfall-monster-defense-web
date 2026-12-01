@@ -59,7 +59,9 @@ local encodeSourcePose=publishSourcePose and newSourcePoseWire()
 local animationStarts=(publishIntermediatePose or publishStepPose) and setmetatable({},{__mode='k'})
 local trailPaths=compactWorld and __JsonDecode(__HostCall('native.trailModels'))
 local trailHistoryDelta=compactWorld and __WebTrailHistoryDelta==true
+local directTrailRecovery=trailHistoryDelta and __WebDirectTrailRecovery==true
 local deltaTrails,deltaTrailAges
+local trailCheckpoint,lastTrailCheckpoint
 local visualRows,recordedEffects={}, {}
 local recordVisual,sampleTrails,flushVisuals
 local hadTrails,visualSequence=false,0
@@ -280,6 +282,7 @@ function MiniGameBattleMgr.InitBattle(args)
   if encodeSourcePose then encodeSourcePose=newSourcePoseWire() end
   if poseJournal then poseJournal=newPoseJournal(animationStarts,transformOwners,not publishSourcePose) end
   if trailHistoryDelta then deltaTrails,deltaTrailAges={}, {} end
+  trailCheckpoint,lastTrailCheckpoint=nil,nil
   __HostCall('battle.init',args.stageId,args.stress==true)
   math.randomseed(__HostCall('rng.seed'),args.stageId)
   originalInit(args)
@@ -353,9 +356,9 @@ if compactWorld then
     end
     return '['..table.concat(parts,',')..']'
   end
-  local function append(kind,subject,data,extra)
+  local function append(kind,subject,data,extra,checkpoint)
     visualSequence=visualSequence+1
-    visualRows[#visualRows+1]={kind,fixedFrame(),visualSequence,subject,data,extra}
+    visualRows[#visualRows+1]={kind,fixedFrame(),visualSequence,subject,data,extra,checkpoint}
   end
   recordVisual=function(kind,object)
     append(kind,object.instance,modelState(object) or false)
@@ -366,6 +369,12 @@ if compactWorld then
   local function appendTrailDelta(world,positions,seen)
     local changed,removed,ages={}, {}, {}
     local frame,fps=fixedFrame(),BATTLE_CONFIG_ENUM.FIXED_FPS
+    local checkpoint=directTrailRecovery and frame%150==1 and frame~=lastTrailCheckpoint
+    if checkpoint then
+      flushVisuals()
+      deltaTrails,deltaTrailAges={},{}
+      trailCheckpoint,lastTrailCheckpoint=frame,frame
+    end
     for _,object in ipairs(world) do
       local instance=object.instance
       if seen[instance]==nil then
@@ -400,10 +409,10 @@ if compactWorld then
       end
     end
     local hasTrails=next(deltaTrails)~=nil
-    if hasTrails or hadTrails then
+    if hasTrails or hadTrails or checkpoint then
       table.sort(changed,function(a,b) return a[1]<b[1] end)
       table.sort(removed)
-      append('trail-delta',removed,changed,ages)
+      append('trail-delta',removed,changed,ages,checkpoint and true or nil)
       hadTrails=hasTrails
     end
   end
@@ -445,8 +454,13 @@ if compactWorld then
   end
   flushVisuals=function()
     if #visualRows>0 then
-      __HostCall('battle.visualHistory',visualJson(visualRows),visualSequence)
+      if directTrailRecovery then
+        __HostCall('battle.visualHistory',visualJson(visualRows),visualSequence,trailCheckpoint,fixedFrame())
+      else
+        __HostCall('battle.visualHistory',visualJson(visualRows),visualSequence)
+      end
       visualRows={}
+      trailCheckpoint=nil
     end
   end
   local forceState=MiniGameBattleAction.ForceChangeState
@@ -661,4 +675,16 @@ function __WebBattleSlice(milliseconds,limit,resume,historicalScale,uiMillisecon
   return state
 end
 __WebBattleFrame=fixedFrame
+__WebCollectBattleWorld=collectWorld
+function __WebResetDirectSource()
+  if not encodeSourcePose or not poseJournal then return end
+  encodeSourcePose=newSourcePoseWire()
+  poseJournal.clearPending()
+  for _,model in pairs(transformOwners) do
+    if not model.destroyed then poseJournal.model(model) end
+  end
+  for _,unit in ipairs(MiniGameBattleScene.allUnit or {}) do poseJournal.unit(unit) end
+  for _,bullet in ipairs(MiniGameBattleScene.allBullet or {}) do poseJournal.bullet(bullet) end
+  for _,model in pairs(effects) do poseJournal.effect(model,true) end
+end
 `;

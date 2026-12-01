@@ -137,6 +137,21 @@ describe('OriginalUiClient', () => {
     await client.dispose();
   });
 
+  test.each(['', '?buffTargetUidSnapshot=0', '?buffTargetUidSnapshot=1'])('opts into private Leticia recipients only with =1 (%s)', async search => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true, value: Object.assign(new EventTarget(), { location: { search } }),
+    });
+    try {
+      const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', new ProgressStore(null));
+      await client.init({ gameplay: true, activityStartStamp: 1_700_000_000, serverNowStamp: 1_764_000_000 });
+      expect(FakeWorker.instances[0]?.posted[0]?.['buffTargetUidSnapshot']).toBe(search.endsWith('=1'));
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
   test('expands repeated audio into the exact original listener order and ignores old sessions', async () => {
     const client=new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
     await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});

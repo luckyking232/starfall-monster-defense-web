@@ -6,11 +6,12 @@ import { installPhaserViewport } from '../platform/viewport';
 import { toFguiChild } from '../ui/tree';
 import {
   PackageRegistry, type FguiBitmapFont, type FguiChild, type FguiComponent, type FguiDependencies, type FguiPackage, type FguiSprite,
-  type FguiTransitionTrack, type FguiTransitionValue,
+  type FguiTransition, type FguiTransitionTrack, type FguiTransitionValue,
 } from './package';
 import { FguiTransitionPlayback, type FguiTransitionCallbacks } from './transition';
 import { paintUbbColors, parseUbbColors, wrapFguiText } from './ubb';
 import { DamageNumberBlitter } from './damage-number-blitter';
+import { compileDamageTimeline, DamageTimelinePlayback } from './damage-timeline';
 import { damageNumberAtlas } from './damage-number-font';
 
 export interface FguiNode {
@@ -68,12 +69,14 @@ interface PointerPress {
 interface FguiRenderOptions {
   damageBatch?: boolean;
   damageFlatten?: boolean;
+  damageTimeline?: boolean;
   renderer?: 'canvas' | 'webgl';
 }
 
 const DAMAGE_NUMBERS = new Set<string>(DAMAGE_POPUP_NAMES);
 const BATTLE_FGUI_PACKAGE = 'ActivityDungeon1017Battle';
 const DAMAGE_NUMBER_POOL_LIMIT = 96;
+type Playback = Pick<FguiTransitionPlayback<FguiNode>, 'advance' | 'stop' | 'scaled'>;
 
 function nineSliceAxis(
   sourceSize: number,
@@ -116,7 +119,7 @@ export class FguiRuntime {
   private readonly windowLayers = new Map<string, number>();
   private readonly annotations = new WeakMap<FguiNode, Phaser.GameObjects.Text>();
   private readonly componentIds = new Map<number, { view: string; node: FguiNode }>();
-  private readonly transitions = new Map<FguiNode, Map<string, FguiTransitionPlayback<FguiNode>>>();
+  private readonly transitions = new Map<FguiNode, Map<string, Playback>>();
   private readonly damageNumbers = new Map<string, FguiNode[]>();
   private readonly damageStacks = new Map<number, Set<FguiNode>>();
   private nextDamageNodeId = 0;
@@ -124,8 +127,10 @@ export class FguiRuntime {
   private readonly damageFrames = new WeakMap<FguiBitmapFont, Map<string, Phaser.Textures.Frame>>();
   private readonly damageBatch: boolean;
   private readonly damageFlatten: boolean;
+  private readonly damageTimeline: boolean;
+  private readonly popupTimelines = new WeakMap<FguiTransition, ReturnType<typeof compileDamageTimeline>>();
   private readonly presses = new Map<number, PointerPress>();
-  private readonly transitionBeganAt = new WeakMap<FguiTransitionPlayback<FguiNode>, number>();
+  private readonly transitionBeganAt = new WeakMap<Playback, number>();
   private readonly atlasLoads = new Map<string, Promise<void>>();
   private readonly loadedCharacters = new Set<string>();
   private activeView = '';
@@ -148,6 +153,7 @@ export class FguiRuntime {
     const query = new URLSearchParams(location.search);
     this.damageBatch = renderOptions.damageBatch ?? query.get('damageBatch') === '1';
     this.damageFlatten = renderOptions.damageFlatten ?? query.get('damageFlatten') === '1';
+    this.damageTimeline = renderOptions.damageTimeline ?? query.get('damageTimeline') === 'sampled';
   }
 
   get views(): ReadonlyMap<string, { root: FguiNode }> {
@@ -488,10 +494,14 @@ export class FguiRuntime {
 
   playTransition(id: number, name: string, callbacks: FguiTransitionCallbacks = {}): void {
     const node = this.find(this.componentPath(id));
-    const names = this.transitions.get(node) ?? new Map<string, FguiTransitionPlayback<FguiNode>>();
+    const names = this.transitions.get(node) ?? new Map<string, Playback>();
     names.get(name)?.stop();
     this.transitions.set(node, names);
-    const playback = new FguiTransitionPlayback(node, this.transitionDefinition(node, name), {
+    const definition = this.transitionDefinition(node, name);
+    const sampled = this.damageTimeline && id < 0 && name === 'in' && callbacks.scaled && callbacks.onComplete &&
+      !callbacks.onLabel && DAMAGE_NUMBERS.has(node.source.name) && !node.clip
+      ? this.popupPlayback(node, definition, callbacks.onComplete) : undefined;
+    const playback = sampled ?? new FguiTransitionPlayback(node, definition, {
       child: (owner, track) => track.targetName ? owner.children.get(track.targetName) : undefined,
       definition: (owner, transition) => this.transitionDefinition(owner, transition),
       position: (owner) => [owner.x, owner.y],
@@ -501,6 +511,26 @@ export class FguiRuntime {
     names.set(name, playback);
     this.transitionBeganAt.set(playback, performance.now());
     if (!this.paused && !document.hidden && playback.advance(0)) this.removePlayback(node, name, playback);
+  }
+
+  private popupPlayback(owner: FguiNode, definition: FguiTransition, complete: () => void): DamageTimelinePlayback | undefined {
+    if (!this.popupTimelines.has(definition)) {
+      this.popupTimelines.set(definition, compileDamageTimeline(definition, name =>
+        Phaser.Tweens.Builders.GetEaseFunction(name.replace(/(InOut|In|Out)$/, '.ease$1')) as (progress: number) => number));
+    }
+    const timeline = this.popupTimelines.get(definition);
+    const target = timeline && owner.children.get(timeline.child);
+    if (!timeline || !target) return;
+    const surface = this.game!.canvas;
+    if (surface.dataset['damageTimeline'] !== 'sampled') surface.dataset['damageTimeline'] = 'sampled';
+    return new DamageTimelinePlayback(timeline, (x,y,sx,sy,alpha) => {
+      const container = target.container;
+      if (!container.scene) return;
+      const scaleChanged = !Object.is(container.scaleX,sx) || !Object.is(container.scaleY,sy);
+      if (scaleChanged) container.setScale(sx,sy);
+      if (scaleChanged || !Object.is(target.x,x) || !Object.is(target.y,y)) this.positionNode(target,x,y);
+      if (container.alpha !== alpha) container.setAlpha(alpha);
+    }, complete);
   }
 
   stopTransition(id: number, name: string): void {
@@ -522,7 +552,7 @@ export class FguiRuntime {
     this.transitionTimeScale = scale;
   }
 
-  private removePlayback(node: FguiNode, name: string, playback: FguiTransitionPlayback<FguiNode>): void {
+  private removePlayback(node: FguiNode, name: string, playback: Playback): void {
     const names = this.transitions.get(node);
     if (names?.get(name) !== playback) return;
     names.delete(name);
@@ -647,6 +677,7 @@ export class FguiRuntime {
         this.sys.game.canvas.dataset['damageSemantic'] = '0';
         this.sys.game.canvas.dataset['damageCommands'] = '0';
         this.sys.game.canvas.dataset['damageFlatten'] = '0';
+        this.sys.game.canvas.dataset['damageTimeline'] = 'original';
         runtime.scene = this;
         this.input.on(Phaser.Input.Events.POINTER_MOVE, (pointer: Phaser.Input.Pointer) => runtime.movePress(pointer));
         for (const event of [Phaser.Input.Events.POINTER_UP, Phaser.Input.Events.POINTER_UP_OUTSIDE]) {

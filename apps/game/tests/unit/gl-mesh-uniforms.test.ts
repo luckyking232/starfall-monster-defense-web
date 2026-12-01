@@ -18,11 +18,14 @@ const inputs = [
   { name: '_MainTex', type: GL.SAMPLER_2D, size: 1 },
 ];
 
-function context() {
+function context(uniforms: (program: number) => typeof inputs = () => inputs,
+  batchAttributes: { name: string; size: number; type: number }[] = []) {
   type Location = { program: number; name: string };
   let count = 0, current = 0;
   const writes: { location: Location; value: number[]; source: ArrayLike<number> | number }[] = [];
   const binds: unknown[] = [];
+  const attributes = (program: number) => [{name:'in_POSITION0',size:1,type:GL.FLOAT_VEC3},
+    ...(program === 2 ? batchAttributes : [])];
   function write(location: Location, source: ArrayLike<number> | number): void {
     expect(current).toBe(location.program);
     writes.push({ location, source, value: typeof source === 'number' ? [source] : Array.from(source) });
@@ -30,7 +33,7 @@ function context() {
   const gl = new Proxy({
     ...GL,
     getContextAttributes: () => ({ alpha: true, preserveDrawingBuffer: true }),
-    getExtension: () => null,
+    getExtension: () => batchAttributes.length ? {vertexAttribDivisorANGLE:()=>{},drawArraysInstancedANGLE:()=>{},drawElementsInstancedANGLE:()=>{}} : null,
     isContextLost: () => false,
     getError: () => GL.NO_ERROR,
     createProgram: () => ++count,
@@ -38,12 +41,12 @@ function context() {
     createBuffer: () => ({}),
     createTexture: () => ({}),
     getShaderParameter: () => true,
-    getProgramParameter: (_program: number, param: number) =>
-      param === GL.ACTIVE_ATTRIBUTES ? 1 : param === GL.ACTIVE_UNIFORMS ? inputs.length : true,
+    getProgramParameter: (program: number, param: number) =>
+      param === GL.ACTIVE_ATTRIBUTES ? attributes(program).length : param === GL.ACTIVE_UNIFORMS ? uniforms(program).length : true,
     getParameter: () => 8,
-    getActiveAttrib: () => ({ name: 'in_POSITION0', size: 1, type: GL.FLOAT_VEC3 }),
-    getAttribLocation: () => 0,
-    getActiveUniform: (_program: number, i: number) => inputs[i],
+    getActiveAttrib: (program: number, i: number) => attributes(program)[i],
+    getAttribLocation: (program: number, name: string) => attributes(program).findIndex(attribute => attribute.name === name),
+    getActiveUniform: (program: number, i: number) => uniforms(program)[i],
     getUniformLocation: (program: number, name: string) => ({ program, name }),
     useProgram: (program: number) => { current = program; },
     uniform1fv: write, uniform4fv: write, uniform2iv: write, uniform1i: write,
@@ -129,4 +132,33 @@ test('reuploads on a restored context using a newly linked program and freshly r
   after.render([instance(after, await material(after, [1, 0, 1, 1], [0, 1]))]);
   expect(writes.filter(write => write.location.name === '_Tint').map(write => write.location.program)).toEqual([1, 2]);
   expect(writes.filter(write => write.location.name === '_MainTex').map(write => write.location.program)).toEqual([1, 2]);
+});
+
+test('only the linked base uniforms determine scalar inverse consumption', async () => {
+  const inverse = {name:'hlslcc_mtx4x4unity_WorldToObject[0]', type:GL.FLOAT_VEC4, size:3};
+  const {canvas,writes}=context(program=>program===2?[inverse]:[]);
+  const renderer = new GlMeshRenderer(canvas);
+  const unused=await material(renderer,[1,1,1,1],[0,1]);
+  const used=await material(renderer,[1,1,1,1],[0,1]);
+  expect(unused.needsWorldToObject).toBe(false);
+  expect(used.needsWorldToObject).toBe(true);
+  const { worldToObject, ...objectOnly }=instance(renderer, unused);
+  renderer.render([objectOnly]);
+  expect(()=>renderer.render([{...objectOnly,material:used}])).toThrow('Missing active shader uniform hlslcc_mtx4x4unity_WorldToObject.');
+  renderer.render([{...objectOnly,material:used,worldToObject}]);
+  expect(writes.at(-1)?.value).toEqual(xyzw.slice(0,12));
+});
+
+test('the reflected inverse requirement includes linked instancing and scalar fallbacks', async () => {
+  const vertexShader = '#version 100\nuniform vec4 hlslcc_mtx4x4unity_ObjectToWorld[4];\nvoid main() { gl_Position = hlslcc_mtx4x4unity_ObjectToWorld[0]; }';
+  const inverseUniform = {name:'unity_WorldToObject[0]',type:GL.FLOAT_VEC4,size:1};
+  for (const [base,batched,expected] of [[false,true,true], [true,false,true], [false,false,false]] as const) {
+    const attrs=[{name:'sfObjectX',size:1,type:GL.FLOAT_VEC4}];
+    if (batched) attrs.push({name:'sfInverseX',size:1,type:GL.FLOAT_VEC4});
+    const {canvas}=context(program=>program===1&&base?[inverseUniform]:[],attrs);
+    const renderer=new GlMeshRenderer(canvas,true,true);
+    const handle=await renderer.createMaterial({vertexShader,fragmentShader:''});
+    expect(renderer.hasInstancedEffects).toBe(true);
+    expect(handle.needsWorldToObject).toBe(expected);
+  }
 });

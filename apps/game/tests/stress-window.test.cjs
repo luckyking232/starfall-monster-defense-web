@@ -236,3 +236,10 @@ test('selects the external window without changing the origin of publication lat
   assert.equal(result.cost.poseReceiveMs.p50, 5);
   assert.equal(result.cost.poseRuleToReceiveMs.p50, 9);
 });
+
+test('a sampled fallback invalidates a direct-render benchmark even after the direct path recovers', () => {
+  const requested = { worldLink:'direct' };
+  const direct = { worldLink:'direct' };
+  assert.deepEqual(meter.auditBenchmarkVariants(requested, [direct, {worldLink:'relayed'}, direct]).mismatches,
+    [{ field:'worldLink', requested:'direct', observed:['direct','relayed'] }]);
+});

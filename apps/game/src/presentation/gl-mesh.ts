@@ -40,6 +40,8 @@ export interface GlMesh {
 
 export interface GlMeshMaterialHandle {
   readonly attributes: readonly string[];
+  /** Includes both the scalar fallback and any linked instance input. */
+  readonly needsWorldToObject?: boolean;
 }
 
 export interface GlMeshInstance {
@@ -47,7 +49,7 @@ export interface GlMeshInstance {
   material: GlMeshMaterialHandle;
   /** Unity-compatible column-major matrices. */
   objectToWorld: Numbers;
-  worldToObject: Numbers;
+  worldToObject?: Numbers | undefined;
   viewProjection: Numbers;
   time: Numbers;
   cameraPosition: Numbers;
@@ -96,7 +98,7 @@ interface BatchProgram extends DrawProgram {
   instanceAttributes: number[];
   instanceFields: MeshInstanceAttribute[];
   custom1: { location: WebGLUniformLocation; value?: boolean } | undefined;
-  needsInverse: boolean;
+  needsWorldToObject: boolean;
 }
 
 interface MaterialProgram extends DrawProgram {
@@ -191,8 +193,9 @@ const decodedImages = new Map<string, WeakRef<BattleImage>>();
 const imageQueue: (() => void)[] = [];
 const maxImageRequests = 8;
 let activeImageRequests = 0;
+type BitmapAlpha = 'none' | 'premultiply';
 
-async function readBattleImage(url: string, bitmap: boolean): Promise<BattleImage> {
+async function readBattleImage(url: string, bitmap: boolean, premultiplyAlpha: BitmapAlpha): Promise<BattleImage> {
   if (activeImageRequests < maxImageRequests) activeImageRequests++;
   else await new Promise<void>(resume => imageQueue.push(resume));
   try {
@@ -203,7 +206,7 @@ async function readBattleImage(url: string, bitmap: boolean): Promise<BattleImag
         if (bitmap) {
           const response = await fetch(url);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          return await createImageBitmap(await response.blob(), { premultiplyAlpha: 'none' });
+          return await createImageBitmap(await response.blob(), { premultiplyAlpha });
         }
         const image = new Image();
         image.crossOrigin = 'anonymous';
@@ -222,13 +225,13 @@ async function readBattleImage(url: string, bitmap: boolean): Promise<BattleImag
   }
 }
 
-export function loadBattleImage(url: string, bitmap = false): Promise<BattleImage> {
-  const key = bitmap ? `bitmap:${url}` : url;
+export function loadBattleImage(url: string, bitmap = false, premultiplyAlpha: BitmapAlpha = 'none'): Promise<BattleImage> {
+  const key = bitmap ? `bitmap:${premultiplyAlpha}:${url}` : url;
   const decoded = decodedImages.get(key)?.deref();
   if (decoded) return Promise.resolve(decoded);
   const cached = imageLoads.get(key);
   if (cached) return cached;
-  const pending = readBattleImage(url, bitmap).then(image => {
+  const pending = readBattleImage(url, bitmap, premultiplyAlpha).then(image => {
     decodedImages.set(key, new WeakRef(image));
     return image;
   }).finally(() => imageLoads.delete(key));
@@ -327,6 +330,10 @@ function matrixSource(name: string): 'objectToWorld' | 'worldToObject' | 'viewPr
     case 'unity_MatrixVP': return 'viewProjection';
     default: return undefined;
   }
+}
+
+function needsWorldToObjectUniform(uniforms: readonly ShaderUniform[]): boolean {
+  return uniforms.some(({ name }) => matrixSource(name) === 'worldToObject');
 }
 
 function prepareUniform(gl: WebGLRenderingContext, info: ShaderUniform): UniformCommand {
@@ -566,7 +573,6 @@ export class GlMeshRenderer {
           flipped?.close();
         }
       }
-      const handle = { attributes: attributes.map(({ name }) => name) };
       const draw: MaterialProgram = {
         program, attributes, uniforms: uniforms.filter(info => !samplers.includes(info)).map(info => prepareUniform(gl, info)),
         textures, material,
@@ -576,6 +582,8 @@ export class GlMeshRenderer {
         draw.batch = batch;
         this.usesInstancedMaterials = true;
       }
+      const handle = { attributes: attributes.map(({ name }) => name),
+        needsWorldToObject: needsWorldToObjectUniform(uniforms) || !!batch && batch.needsWorldToObject };
       this.materials.set(handle, draw);
       return handle;
     } catch (error) {
@@ -616,7 +624,7 @@ export class GlMeshRenderer {
       const custom1 = reflected.uniforms.find(info => info.name === 'sfUseCustom1');
       return { program, attributes: meshAttributes, uniforms: uniforms.map(info => prepareUniform(gl, info)), textures,
         instanceFields, instanceAttributes, custom1: custom1 && { location: custom1.location },
-        needsInverse: instanceFields.some(name => name.startsWith('sfInverse')) };
+        needsWorldToObject: instanceFields.some(name => name.startsWith('sfInverse')) || needsWorldToObjectUniform(uniforms) };
     } catch (error) {
       if (program) gl.deleteProgram(program);
       // A device may lack enough vertex attributes for the variant. The original program still draws it.
@@ -673,7 +681,7 @@ export class GlMeshRenderer {
       const mesh = batch && this.meshes.get(command.mesh);
       if (mesh && batch && ext && material) {
         const needsTint = batch.instanceFields.includes('sfTint') && !mesh.colors;
-        const end = meshBatchEnd(commands, start, to, batch.needsInverse, needsTint);
+        const end = meshBatchEnd(commands, start, to, batch.needsWorldToObject, needsTint);
         if (end > start + 1) {
           this.drawBatch(ext, mesh, material.material, batch, commands, start, end);
           start = end;

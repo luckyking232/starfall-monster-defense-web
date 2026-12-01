@@ -1,4 +1,5 @@
 import type { BattlePublishMode, BattlePublishSteps } from '../../src/platform/foreground-clock';
+import type { DirectBattleKey } from './direct-battle-port';
 
 export const UI_PROTOCOL = 'starfall.monster-defense.original-ui/1';
 
@@ -69,13 +70,22 @@ export type UiEvent =
   | { name: 'stress-loadout'; report: UiStressLoadoutReport }
   | { name: 'linear-catapult-used' }
   | { name: 'annisi-center-snapshot-used'; centers: number }
+  | { name: 'buff-target-uid-snapshot-used'; buffId: 78040521 | 78040522; targetCount: number }
   | { name: 'range-geometry-used'; route: 'circle' | 'rect'; frame: number }
+  | { name: 'buff-ledger-used'; route: 'remove' | 'snapshot' | 'fallback'; frame: number }
   | { name: 'unit-maintenance-used'; frame: number; summonSlots: number }
+  | { name: 'empty-target-clear-used'; frame: number; units: number }
   | { name: 'summon-storage-used'; frame: number; uid: number }
   | { name: 'buff-dispatch-used'; route: 'bullet' | 'timed'; frame: number }
   | { name: 'battle-close'; battleEpoch?: number }
   | ({ name: 'world'; state: import('../../src/engine/protocol').RuleState; battleEpoch?: number; stateAt?: number; eventSequence?: number } & UiWorldPublication)
   | { name: 'visual-history'; battleEpoch: number; events: import('./battle-visual-history').BattleVisualEvent[] }
+  | { name: 'visual-history-reset'; battleEpoch: number; baseSequence: number }
+  | ({ name: 'world-direct-published'; battleEpoch: number; frame: number; paused: boolean; speedIndex: number | null;
+      stateAt: number; eventSequence: number; wireBytes: number; trailDelta: boolean;
+      pooled: boolean; ownerReturns: number; forwarded: number; superseded: number } & UiWorldPublication)
+  | { name: 'direct-render-fallback'; key: DirectBattleKey; reason: string }
+  | { name: 'direct-render-ready'; key: DirectBattleKey }
   | { name: 'clear-earned'; stageId: number; assisted?: true }
   | { name: 'progress-save-failed'; endless?: true }
   | { name: 'settlement'; stageId: number; frame: number; win: boolean; loss: boolean; wave: number; kills: number; endless?: EndlessRunOrigin }
@@ -109,8 +119,11 @@ export interface UiReadyMessage extends Envelope {
   clockWake?: 'message' | 'timer';
   linearCatapult?: boolean;
   annisiCenterSnapshot?: boolean;
+  buffTargetUidSnapshot?: boolean;
   rangeGeometry?: 'original' | 'scalar';
+  buffLedger?: 'original' | 'linked';
   unitMaintenance?: 'lean' | 'original';
+  emptyTargetClear?: boolean;
   summonStorage?: 'strong' | 'weak';
   buffDispatch?: UiBuffDispatch;
   requestId: number;
@@ -240,13 +253,17 @@ export interface UiInitRequest {
   audioImpactRepeats?: boolean;
   linearCatapult?: boolean;
   annisiCenterSnapshot?: boolean;
+  buffTargetUidSnapshot?: boolean;
   scalarRangeGeometry?: boolean;
+  linkedBuffLedger?: boolean;
   leanUnitMaintenance?: boolean;
+  emptyTargetClear?: boolean;
   weakSummonStorage?: boolean;
   buffDispatch?: UiBuffDispatch;
   compactWorldPackets?: boolean;
   trailHistoryDelta?: boolean;
   worldPacketPool?: boolean;
+  directBattleRender?: boolean;
 }
 
 export interface UiWorldPacketReturn extends Envelope {
@@ -254,6 +271,11 @@ export interface UiWorldPacketReturn extends Envelope {
   leaseId: number;
   packet: ArrayBuffer;
 }
+
+export type UiDirectRenderRequest = { protocol: typeof UI_PROTOCOL; key: DirectBattleKey } & (
+  | { type: 'bind-direct-render'; port: MessagePort; submitSeed: number }
+  | { type: 'unbind-direct-render' }
+);
 
 export interface UiClickRequest {
   protocol: typeof UI_PROTOCOL;
@@ -283,4 +305,4 @@ export interface UiPresentationRequest {
     | { kind: 'progress'; clearedStageIds: number[]; assistedStageIds: number[] };
 }
 
-export type UiClientRequest = UiInitRequest | UiClickRequest | UiPresentationRequest | UiDisposeRequest | UiWorldPacketReturn;
+export type UiClientRequest = UiInitRequest | UiClickRequest | UiPresentationRequest | UiDisposeRequest | UiWorldPacketReturn | UiDirectRenderRequest;

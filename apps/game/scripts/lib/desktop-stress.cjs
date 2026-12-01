@@ -59,12 +59,14 @@ function installDesktopObserver() {
   if (typeof OffscreenCanvas === 'function') recordContexts(OffscreenCanvas.prototype, 'offscreen-main');
 
   window.addEventListener('starfall:world-submit', ({ detail }) => submissions.push(detail));
-  function captureWorld({ battleEpoch, eventSequence, stateAt, state }) {
+  function recordSpeed(battleEpoch, frame, speedIndex) {
     const lastSpeed = speeds.at(-1);
-    if (Number.isInteger(state.speedIndex) &&
-        (!lastSpeed || lastSpeed.battleEpoch !== battleEpoch || lastSpeed.speedIndex !== state.speedIndex)) {
-      speeds.push({ at: now(), frame: state.fixedFrame, battleEpoch, speedIndex: state.speedIndex });
+    if (Number.isInteger(speedIndex) && (!lastSpeed || lastSpeed.battleEpoch !== battleEpoch || lastSpeed.speedIndex !== speedIndex)) {
+      speeds.push({ at: now(), frame, battleEpoch, speedIndex });
     }
+  }
+  function captureWorld({ battleEpoch, eventSequence, stateAt, state }) {
+    recordSpeed(battleEpoch, state.fixedFrame, state.speedIndex);
     if (state.fixedFrame - lastDensityFrame < 30) return;
     let live = 0, deadOnField = 0;
     for (const unit of state.units) {
@@ -79,6 +81,15 @@ function installDesktopObserver() {
     damageNumbers = 0;
   }
   window.addEventListener('starfall:compact-world', ({ detail }) => captureWorld(detail));
+  window.addEventListener('starfall:direct-drawn', ({ detail }) => {
+    const {key,frame,speedIndex,paused,counts,eventSequence,stateAt}=detail;
+    if (frame - lastDensityFrame < 30) return;
+    density.push({ at: now(), stateAt, battleEpoch:key.epoch, eventSequence, frame, logicMs:frame * 1000 / 30,
+      speed:speedIndex, paused, kills:counts.kills, live:counts.live, deadOnField:counts.dead,
+      projectiles:counts.projectiles, effects:counts.effects, damageNumbers });
+    lastDensityFrame=frame;
+    damageNumbers=0;
+  });
   const NativeWorker = window.Worker;
   window.Worker = class extends NativeWorker {
     postMessage(message, ...rest) {
@@ -101,6 +112,7 @@ function installDesktopObserver() {
         if (data.event.name === 'rule-control') controls.push(data.event);
         if (data.event.name === 'stress-loadout') loadout = data.event.report;
         if (data.event.name === 'world') captureWorld(data.event);
+        if (data.event.name === 'world-direct-published') recordSpeed(data.event.battleEpoch, data.event.frame, data.event.speedIndex);
       });
     }
   };

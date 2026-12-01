@@ -237,7 +237,7 @@ function correlatePresentations(submissions, presentations) {
 
 function auditBenchmarkVariants(requested, observations) {
   const end = observations.at(-1) ?? {};
-  const enforceThroughout = new Set(['renderer', 'renderOwner', 'worldApi', 'worldBatch']);
+  const enforceThroughout = new Set(['renderer', 'renderOwner', 'worldApi', 'worldBatch', 'worldLink']);
   const expected = { ...requested };
   if (expected.renderOwner && expected.worldPacket) expected.worldTransport = expected.worldPacket === 'compact' ? 'compact' : 'state';
   const mismatches = [];

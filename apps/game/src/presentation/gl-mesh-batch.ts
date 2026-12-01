@@ -70,12 +70,12 @@ export function batchMeshShader(vertex: string, fragment: string, attributes: Re
 
 type Values = ArrayLike<number>;
 
-function affine(matrix: Values): boolean {
-  return matrix.length === 16 && matrix[3] === 0 && matrix[7] === 0 && matrix[11] === 0 && matrix[15] === 1;
+function affine(matrix: Values | undefined): boolean {
+  return matrix !== undefined && matrix.length === 16 && matrix[3] === 0 && matrix[7] === 0 && matrix[11] === 0 && matrix[15] === 1;
 }
 
-function supported(instance: GlMeshInstance, needsInverse: boolean, needsTint: boolean): boolean {
-  return affine(instance.objectToWorld) && (!needsInverse || affine(instance.worldToObject)) &&
+function supported(instance: GlMeshInstance, needsWorldToObject: boolean, needsTint: boolean): boolean {
+  return affine(instance.objectToWorld) && (!needsWorldToObject || affine(instance.worldToObject)) &&
     (!needsTint || !!instance.vertexColor);
 }
 
@@ -90,17 +90,17 @@ type EffectCommand = {command: GlMeshInstance};
 
 /** Find a contiguous run that shares a program, geometry, and all remaining uniforms. */
 export function meshBatchEnd(commands: readonly EffectCommand[], start: number, end: number,
-  needsInverse: boolean, needsTint: boolean): number {
+  needsWorldToObject: boolean, needsTint: boolean): number {
   const first = commands[start]!.command;
   let next = start + 1;
-  if (!supported(first, needsInverse, needsTint)) return next;
+  if (!supported(first, needsWorldToObject, needsTint)) return next;
   const limit = Math.min(end, start + maxMeshBatch);
   for (; next < limit; next++) {
     const instance = commands[next]!.command;
     if (instance.mesh !== first.mesh || instance.material !== first.material ||
       instance.uniforms !== first.uniforms || !!instance.custom1 !== !!first.custom1 ||
       !sameValues(instance.time, first.time) || !sameValues(instance.cameraPosition, first.cameraPosition) ||
-      !sameValues(instance.viewProjection, first.viewProjection) || !supported(instance, needsInverse, needsTint)) break;
+      !sameValues(instance.viewProjection, first.viewProjection) || !supported(instance, needsWorldToObject, needsTint)) break;
   }
   return next;
 }
@@ -120,6 +120,7 @@ export function writeMeshInstance(data: Float32Array, offset: number,
         stride = 4;
         break;
       case 'sfInverseX': case 'sfInverseY': case 'sfInverseZ':
+        if (!instance.worldToObject) throw new Error(`Missing worldToObject for ${name}`);
         values = instance.worldToObject;
         row = inverseRows.indexOf(name);
         stride = 4;

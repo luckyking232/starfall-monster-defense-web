@@ -117,6 +117,18 @@ export function takeBattlePacket(global: object): ArrayBuffer {
 
 const text = new TextDecoder('utf-8', { fatal: true });
 const FORMAT = 0x31504253; // "SBP1"
+
+export function readBattlePacketHeader(buffer: ArrayBuffer, usedBytes = buffer.byteLength) {
+  const bytes = new DataView(buffer, 0, usedBytes);
+  if (bytes.getUint32(0, true) !== FORMAT) throw new Error('Unknown battle snapshot format');
+  let at = 6;
+  for (let i = bytes.getUint16(4, true); i > 0; i--) at += 2 + bytes.getUint16(at, true);
+  const frame = bytes.getUint32(at, true);
+  const flags = bytes.getUint8(at + 16);
+  at += 17;
+  for (let bit = 1; bit < 16; bit *= 2) if (flags & bit) at += 8;
+  return { frame, paused: (flags & 32) !== 0, speedIndex: flags & 16 ? bytes.getFloat64(at, true) : null };
+}
 export interface BattleRenderTransfer {
   packet: ArrayBuffer;
   bytes?: number;

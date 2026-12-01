@@ -39,13 +39,19 @@ function options() {
     'pose-queue': {type:'string'},
     'world-packet-pool': {type:'string'},
     'particle-age-cache': {type:'string'},
+    'effect-inverse': {type:'string'},
     'trail-history': {type:'string'},
+    'world-link': {type:'string'},
     'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'}, 'damage-commands': {type:'string'},
     'audio-impact-repeats': {type:'string'},
     'damage-flatten': {type:'string'},
+    'damage-timeline': {type:'string'},
     'linear-catapult': {type:'string'},
     'annisi-center-snapshot': {type:'string'},
+    'buff-target-uid-snapshot': {type:'string'},
+    'empty-target-clear': {type:'string'},
     'range-geometry': {type:'string'},
+    'buff-ledger': {type:'string'},
     'buff-dispatch': {type:'string'},
     'unit-maintenance': {type:'string'},
     'summon-storage': {type:'string'},
@@ -70,14 +76,20 @@ function options() {
       '                     [--render-owner main|worker] [--world-packet legacy|compact]',
       '                     [--world-api webgl|webgl2]',
       '                     [--world-packet-pool 0|1] (with --world-packet compact)',
-      '                     [--particle-age-cache 0|1] (unchanged exact ages on DOM WebGL)',
+      '                     [--particle-age-cache 0|1] (unchanged exact ages on WebGL)',
+      '                     [--effect-inverse full|linked] (compute only linked effect inverses)',
       '                     [--trail-history original|delta] (with --world-packet compact)',
+      '                     [--world-link relayed|direct] (direct transfers source journals to the render Worker)',
       '                     [--damage-batch 0|1] [--damage-semantic 0|1] [--damage-commands 0|1]',
       '                     [--audio-impact-repeats 0|1] (transport repeated single-sample impacts together)',
       '                     [--damage-flatten 0|1] (with --damage-commands 1)',
+      '                     [--damage-timeline original|sampled] (with --damage-commands 1)',
       '                     [--linear-catapult 0|1] (original or linear Feinisi target selection)',
       '                     [--annisi-center-snapshot 0|1] (snapshot the original Annisi target centers)',
+      '                     [--buff-target-uid-snapshot 0|1] (snapshot Leticia talent recipient UIDs)',
+      '                     [--empty-target-clear 0|1] (skip scans only while original targets are unset)',
       '                     [--range-geometry original|scalar] (optimize native circle and line range checks)',
+      '                     [--buff-ledger original|linked] (with --buff-dispatch indexed)',
       '                     [--buff-dispatch original|indexed] (bullet listeners and timed buff updates)',
       '                     [--unit-maintenance original|lean] (native unit update and summon expiry)',
       '                     [--summon-storage strong|weak] (retire only fully destroyed summons)',
@@ -145,15 +157,21 @@ function options() {
     worldApi: variant('world-api', ['webgl', 'webgl2']),
     worldPacketPool: variant('world-packet-pool', ['0', '1']),
     particleAgeCache: variant('particle-age-cache', ['0', '1']),
+    effectInverse: variant('effect-inverse', ['full', 'linked']),
     trailHistory: variant('trail-history', ['original', 'delta']),
+    worldLink: variant('world-link', ['relayed', 'direct']),
     damageBatch: variant('damage-batch', ['0', '1']),
     damageSemantic: variant('damage-semantic', ['0', '1']),
     damageCommands: variant('damage-commands', ['0', '1']),
     audioImpactRepeats: variant('audio-impact-repeats', ['0', '1']),
     damageFlatten: variant('damage-flatten', ['0', '1']),
+    damageTimeline: variant('damage-timeline', ['original', 'sampled']),
     linearCatapult: variant('linear-catapult', ['0', '1']),
     annisiCenterSnapshot: variant('annisi-center-snapshot', ['0', '1']),
+    buffTargetUidSnapshot: variant('buff-target-uid-snapshot', ['0', '1']),
+    emptyTargetClear: variant('empty-target-clear', ['0', '1']),
     rangeGeometry: variant('range-geometry', ['original', 'scalar']),
+    buffLedger: variant('buff-ledger', ['original', 'linked']),
     buffDispatch: variant('buff-dispatch', ['original', 'indexed']),
     unitMaintenance: variant('unit-maintenance', ['original', 'lean']),
     summonStorage: variant('summon-storage', ['strong', 'weak']),
@@ -162,6 +180,8 @@ function options() {
     'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
   assert(variants.damageFlatten !== '1' || variants.damageCommands === '1',
     '--damage-flatten 1 requires --damage-commands 1');
+  assert(variants.damageTimeline !== 'sampled' || variants.damageCommands === '1',
+    '--damage-timeline sampled requires --damage-commands 1');
   assert(variants.publishMode !== 'step-pose' || (variants.battleClock === 'worker' && variants.worldPacket === 'compact' &&
     variants.publishSteps !== '2'), '--publish-mode step-pose requires --battle-clock worker, --world-packet compact and a 4-step full boundary');
   assert(variants.sourcePosePackets !== '1' || (variants.battleClock === 'worker' && variants.worldPacket === 'compact' &&
@@ -174,11 +194,17 @@ function options() {
     '--pose-queue two requires DOM WebGL with source full and per-step poses');
   assert(variants.trailHistory === undefined || variants.worldPacket === 'compact',
     '--trail-history requires --world-packet compact');
-  assert(variants.particleAgeCache !== '1' || (values.backend === 'webgl' && variants.renderOwner === undefined),
-    '--particle-age-cache 1 requires DOM WebGL');
+  assert(variants.particleAgeCache !== '1' || values.backend === 'webgl',
+    '--particle-age-cache 1 requires WebGL');
+  assert(variants.effectInverse !== 'linked' || values.backend === 'webgl',
+    '--effect-inverse linked requires WebGL');
   assert(variants.interpolate !== '1' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
     variants.publishSteps === '2' && variants.renderOwner === undefined),
   '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
+  assert(variants.worldLink !== 'direct' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
+    variants.worldPacket === 'compact' && variants.renderOwner === 'worker' && variants.publishMode === 'step-pose' &&
+    variants.sourcePosePackets === '1' && variants.sourceFullPackets === '1' && variants.trailHistory === 'delta'),
+  '--world-link direct requires the Worker-owned WebGL, compact source-full step poses and trail deltas');
   return { backend: values.backend, durationMs, label, base, proxy, profile, pauseSamples, resources: values.resources,
     desktopWindow: values['desktop-window'], submissionWindow: values['submission-window'],
     mainCpuProfile: values['main-cpu-profile'], manualStart: values['manual-start'],
@@ -239,6 +265,8 @@ function installObserver({ recordPublications } = {}) {
     audioImpactMessagesSaved: 0,
     buffDispatchUsage: { bullet: null, timed: null },
     rangeGeometryUse: {},
+    buffLedgerUse: {},
+    directLink: null,
   };
   const publications = [];
   if (recordPublications) window.builtinPublications = () => publications;
@@ -279,6 +307,7 @@ function installObserver({ recordPublications } = {}) {
     if (detail.bufferedPose && detail.battleEpoch === activeEpoch) observation.bufferedDraws++;
   });
   window.addEventListener('starfall:compact-world', ({ detail }) => battleWorker?.observeWorld(detail, 'compact'));
+  window.addEventListener('starfall:direct-drawn', ({ detail }) => battleWorker?.observeDirectReceipt(detail));
   const NativeWorker = window.Worker;
   window.Worker = class extends NativeWorker {
     pendingTicks = new Map();
@@ -295,7 +324,10 @@ function installObserver({ recordPublications } = {}) {
           observation.clockWake = data.clockWake;
           observation.linearCatapultEnabled = data.linearCatapult;
           observation.annisiCenterSnapshotEnabled = data.annisiCenterSnapshot;
+          observation.buffTargetUidSnapshotEnabled = data.buffTargetUidSnapshot;
+          observation.emptyTargetClearEnabled = data.emptyTargetClear;
           observation.rangeGeometryMode = data.rangeGeometry;
+          observation.buffLedgerMode = data.buffLedger;
           observation.unitMaintenanceMode = data.unitMaintenance;
           observation.summonStorageMode = data.summonStorage;
           observation.buffDispatchMode = data.buffDispatch;
@@ -327,8 +359,16 @@ function installObserver({ recordPublications } = {}) {
         const event = data.event;
         if (event.name === 'linear-catapult-used') observation.linearCatapultUsed = true;
         if (event.name === 'annisi-center-snapshot-used') observation.annisiCenterSnapshotUsed = event.centers;
+        if (event.name === 'buff-target-uid-snapshot-used') {
+          observation.buffTargetUidSnapshotUsed ??= {};
+          observation.buffTargetUidSnapshotUsed[event.buffId] = event.targetCount;
+        }
+        if (event.name === 'empty-target-clear-used') observation.emptyTargetClearUsed = { frame: event.frame, units: event.units };
         if (event.name === 'range-geometry-used' && (event.route === 'circle' || event.route === 'rect') && Number.isSafeInteger(event.frame)) {
           observation.rangeGeometryUse[event.route] ??= { frame: event.frame };
+        }
+        if (event.name === 'buff-ledger-used' && ['remove','snapshot','fallback'].includes(event.route) && Number.isSafeInteger(event.frame)) {
+          observation.buffLedgerUse[event.route] ??= { frame: event.frame };
         }
         if (event.name === 'unit-maintenance-used' && Number.isSafeInteger(event.frame) && event.frame > 0 &&
             Number.isSafeInteger(event.summonSlots) && event.summonSlots > 0) {
@@ -354,8 +394,11 @@ function installObserver({ recordPublications } = {}) {
           observation.trailHistory = null;
           observation.audioImpactBatches = observation.audioImpactMessagesSaved = 0;
           observation.unitMaintenanceUse = null;
+          observation.emptyTargetClearUsed = null;
           observation.summonStorageUse = null;
           observation.rangeGeometryUse = {};
+          observation.buffLedgerUse = {};
+          observation.directLink = null;
           observation.pooledWorldPackets = observation.returnedWorldPackets = 0;
           observation.starts.push({ stageId: event.stageId, stress: event.stress });
           this.tracking = event.stress === true;
@@ -380,10 +423,21 @@ function installObserver({ recordPublications } = {}) {
         if (['clear-earned', 'endless-record', 'progress-save-failed'].includes(event.name) ||
             (event.name === 'settlement' && event.endless)) observation.scoreEvents.push(event);
         if (event.name === 'world') this.observeWorld(event);
+        if (event.name === 'world-direct-published') {
+          this.observePublication(event, event.frame, 'compact');
+          if (event.trailDelta) observation.trailHistory = 'delta';
+          observation.directLink = { forwarded: event.forwarded, superseded: event.superseded, ownerReturns: event.ownerReturns };
+          if (event.pooled) observation.pooledWorldPackets++;
+          observation.returnedWorldPackets = Math.max(observation.returnedWorldPackets, event.ownerReturns);
+          this.speed = event.speedIndex;
+          this.paused = event.paused;
+          observation.lastFrame = event.frame;
+        }
       });
     }
 
-    observeWorld({ state, publishSteps, publishMode, publicationKind, publishedAt, battleEpoch, eventSequence, stateAt, wireBytes, stepPoseCost, packetKind }, packet = 'legacy') {
+    observePublication({publishSteps, publishMode, publicationKind, publishedAt, battleEpoch, eventSequence, stateAt,
+      packetKind, wireBytes, stepPoseCost, visualSequence, forwarded, superseded, ownerReturns}, frame, packet) {
       observation.worldPacket = packet;
       if (publishSteps !== undefined) observation.publishSteps = String(publishSteps);
       if (publishMode !== undefined) observation.publishMode = publishMode;
@@ -395,8 +449,22 @@ function installObserver({ recordPublications } = {}) {
         if (packetKind === 'source-journal') observation.sourceFullPublications++;
       }
       if (recordPublications && Number.isFinite(publishedAt)) publications.push({ at: publishedAt,
-        receivedAt: performance.timeOrigin + performance.now(), frame: state.fixedFrame, battleEpoch, eventSequence, stateAt,
-        publishSteps, publishMode, publicationKind, packetKind, wireBytes, ...(stepPoseCost && { stepPoseCost }) });
+        ...(forwarded === undefined ? {receivedAt:performance.timeOrigin + performance.now()} :
+          {metadataReceivedAt:performance.timeOrigin + performance.now(),visualSequence,forwarded,superseded,ownerReturns}),
+        frame, battleEpoch, eventSequence, stateAt, publishSteps, publishMode, publicationKind, packetKind, wireBytes,
+        ...(stepPoseCost && {stepPoseCost}) });
+    }
+
+    observeDirectReceipt({frame, paused, speedIndex, counts}) {
+      if (frame - lastDensityFrame < 30 && observation.world?.paused === paused) return;
+      observation.maxOpponents = Math.max(observation.maxOpponents, counts.opponents);
+      observation.world = { frame, paused, speed:speedIndex, ...counts };
+      lastDensityFrame = frame;
+    }
+
+    observeWorld(event, packet = 'legacy') {
+      const { state } = event;
+      this.observePublication(event, state.fixedFrame, packet);
       this.speed = state.speedIndex;
       this.paused = state.paused;
       observation.lastFrame = state.fixedFrame;
@@ -445,7 +513,9 @@ function observePage() {
     actualVariants: {
       renderer: canvas?.dataset.renderer, worldApi: canvas?.dataset.worldApi, worldBatch: canvas?.dataset.effectBatching,
       particleAgeCache: canvas?.dataset.particleAgeCache,
+      effectInverse: canvas?.dataset.effectInverse,
       renderOwner: canvas ? canvas.dataset.renderOwner ?? 'dom-main' : undefined, worldTransport: canvas?.dataset.worldTransport,
+      worldLink: canvas ? canvas.dataset.worldLink ?? 'relayed' : undefined,
       battleClock: observation.battleClock, worldPacket: observation.worldPacket,
       trailHistory: observation.trailHistory,
       audioImpactRepeats: observation.audioImpactBatches ? '1' : '0',
@@ -461,12 +531,20 @@ function observePage() {
       worldPacketPool: observation.pooledWorldPackets ? (observation.returnedWorldPackets ? '1' : 'no-returns') : '0',
       damageBatch: fgui?.dataset.damageBatch, damageSemantic: fgui?.dataset.damageSemantic, damageCommands: fgui?.dataset.damageCommands,
       damageFlatten: fgui?.dataset.damageFlatten,
+      damageTimeline: fgui?.dataset.damageTimeline,
       linearCatapult: observation.linearCatapultEnabled === true ? (observation.linearCatapultUsed ? '1' : 'unused') :
         observation.linearCatapultEnabled === false ? '0' : undefined,
       annisiCenterSnapshot: observation.annisiCenterSnapshotEnabled === true ? (observation.annisiCenterSnapshotUsed ? '1' : 'unused') :
         observation.annisiCenterSnapshotEnabled === false ? '0' : undefined,
+      buffTargetUidSnapshot: observation.buffTargetUidSnapshotEnabled === true ?
+        (observation.buffTargetUidSnapshotUsed?.[78040521] > 0 && observation.buffTargetUidSnapshotUsed?.[78040522] > 0 ? '1' : 'unused') :
+        observation.buffTargetUidSnapshotEnabled === false ? '0' : undefined,
+      emptyTargetClear: observation.emptyTargetClearEnabled === true ? (observation.emptyTargetClearUsed ? '1' : 'unused') :
+        observation.emptyTargetClearEnabled === false ? '0' : undefined,
       rangeGeometry: observation.rangeGeometryMode === 'scalar' &&
         !(observation.rangeGeometryUse.circle && observation.rangeGeometryUse.rect) ? 'unused' : observation.rangeGeometryMode,
+      buffLedger: observation.buffLedgerMode === 'linked' ? (observation.buffLedgerUse.fallback ? 'fallback' :
+        observation.buffLedgerUse.remove && observation.buffLedgerUse.snapshot ? 'linked' : 'unused') : observation.buffLedgerMode,
       buffDispatch: observation.buffDispatchMode === 'indexed' &&
         !(observation.buffDispatchUsage.bullet && observation.buffDispatchUsage.timed) ? 'unused' : observation.buffDispatchMode,
       unitMaintenance: observation.unitMaintenanceMode === 'lean' && !observation.unitMaintenanceUse ? 'unused' : observation.unitMaintenanceMode,
@@ -513,6 +591,7 @@ function installPauseProbe() {
           current.appliedFrame = receipt.step;
           current.appliedReceived = performance.now();
         }
+        if(data?.type==='event' && data.event.name==='world-direct-published') observeWorld({fixedFrame:data.event.frame,paused:data.event.paused});
         if(current && data?.type==='open' && data.window==='MiniGameBattlePauseWindow') current.open=performance.now();
       });
     }

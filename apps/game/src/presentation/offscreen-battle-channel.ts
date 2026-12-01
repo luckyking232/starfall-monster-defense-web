@@ -2,13 +2,18 @@ import type { RuleState } from '../engine/protocol';
 import type { NativeModel } from './native-world';
 import type { BattleRenderTransfer } from '../../runtime/ui/battle-packet';
 import type { ProjectedTrailSample } from '../../runtime/ui/battle-visual-history';
+import type { DirectBattleKey, DirectDrawReceipt } from '../../runtime/ui/direct-battle-port';
 
 export type EffectBatching = 'instanced' | 'legacy';
 type SnapshotPayload = { state: RuleState; packet?: never; packetBytes?: never } | { packet: ArrayBuffer; state?: never; packetBytes?: number };
 export type BattleRenderRequest =
-  | { kind: 'init'; surface: OffscreenCanvas; baseUrl: string; batchEffects: boolean; preferWebGL2?: boolean }
+  | { kind: 'init'; surface: OffscreenCanvas; baseUrl: string; batchEffects: boolean; preferWebGL2?: boolean; particleAgeCache?: boolean;
+      omitUnusedEffectInverse?: boolean }
   | { kind: 'prepare'; id: number; stageId: number }
   | { kind: 'economy'; enabled: boolean }
+  | { kind: 'direct-port'; key: DirectBattleKey; port: MessagePort; measured: boolean }
+  | { kind: 'direct-suspend'; key: DirectBattleKey; suspended: boolean }
+  | { kind: 'retire-direct'; key: DirectBattleKey }
   | ({ kind: 'draw'; id: number; markerId?: number; history?: readonly EffectHistoryFrame[] } & SnapshotPayload)
   | { kind: 'reset' }
   | { kind: 'dispose' };
@@ -16,6 +21,7 @@ export type BattleRenderRequest =
 export type BattleRenderReply =
   | { kind: 'prepared'; id: number; batching: EffectBatching; api?: 'webgl' | 'webgl2' }
   | { kind: 'drawn'; id: number; at?: number; returnedPacket?: ArrayBuffer }
+  | { kind: 'direct-drawn'; receipt: DirectDrawReceipt }
   | { kind: 'restored'; batching: EffectBatching; api?: 'webgl' | 'webgl2' }
   | { kind: 'failed'; message: string };
 

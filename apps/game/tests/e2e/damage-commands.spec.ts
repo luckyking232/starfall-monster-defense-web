@@ -2,23 +2,24 @@ import { expect, test } from '@playwright/test';
 import { openFixture } from './fixture';
 import { openChooser, originalClick } from './navigation';
 
-for (const renderer of ['canvas','webgl'] as const) {
-  test(`local compact damage commands match original ${renderer} popup pixels and cleanup`, async ({ page }) => {
+for (const [renderer, staticHeal] of [['canvas', true], ['webgl', true], ['webgl', false]] as const) {
+  test(`local compact damage commands match original ${renderer} popup pixels and cleanup (${staticHeal ? 'static' : 'animated'} heal)`, async ({ page }) => {
     await openFixture(page);
-    const result = await page.evaluate(async (renderer) => {
+    const result = await page.evaluate(async ({ renderer, staticHeal }) => {
       const { FguiRuntime } = await import(/* @vite-ignore */ new URL('assets/fgui-probe.js', document.baseURI).href);
       const authored = await (await fetch('assets/fgui/ActivityDungeon1017Battle.json')).json();
       const healId = authored.componentIndex.GreenHpNumberTips;
-      delete authored.components[healId].transitions;
+      if (staticHeal) delete authored.components[healId].transitions;
       const names = ['NormalHitNumberTips','CritHitNumberTips','GreenHpNumberTips'];
       const summaries = [];
-      for (const mode of ['original','compact','flatten']) {
+      for (const mode of ['original','compact','flatten','sampled']) {
         const compact = mode !== 'original';
-        const flattened = mode === 'flatten';
+        const flattened = mode === 'flatten' || mode === 'sampled';
         const pkg = structuredClone(authored);
         const container = document.createElement('div');
         document.getElementById('app')!.append(container);
-        const runtime = new FguiRuntime(container, () => {}, true, undefined, true, { renderer, damageBatch: true, damageFlatten:flattened });
+        const runtime = new FguiRuntime(container, () => {}, true, undefined, true,
+          { renderer, damageBatch:true, damageFlatten:flattened, damageTimeline:mode === 'sampled' });
         runtime.stepTransitions = () => {};
         let nextId = 0;
         const wrap = (source: any, componentId = '', overrides: object = {}) => ({
@@ -33,7 +34,7 @@ for (const renderer of ['canvas','webgl'] as const) {
         };
         let hud = await open();
         // Exercise the valid no-transition branch after the original asset hash check.
-        delete runtime.registry.package('ActivityDungeon1017Battle').components[healId].transitions;
+        if (staticHeal) delete runtime.registry.package('ActivityDungeon1017Battle').components[healId].transitions;
         const stacks = new Map<number, Set<any>>();
         const add = async (rows: number[]) => {
           if (compact) {
@@ -107,7 +108,7 @@ for (const renderer of ['canvas','webgl'] as const) {
         await add([0,10,94,330,250]);
         await sample();
         summaries.push({ frames, surviving, children:hud.node.children.size, active:runtime.game.canvas.dataset.damageCommands,
-          flattened:runtime.game.canvas.dataset.damageFlatten });
+          flattened:runtime.game.canvas.dataset.damageFlatten, timeline:runtime.game.canvas.dataset.damageTimeline });
         runtime.dispose();
         container.remove();
       }
@@ -115,15 +116,16 @@ for (const renderer of ['canvas','webgl'] as const) {
       const differences = candidates.map(candidate=>baseline!.frames.map((frame,index)=>frame.reduce(
         (n,byte,i)=>n+Number(byte!==candidate.frames[index]![i]),0)));
       return { differences, surviving:summaries.map(s=>s.surviving), children:summaries.map(s=>s.children), active:summaries.map(s=>s.active),
-        flattened:summaries.at(-1)?.flattened,
+        flattened:summaries.at(-1)?.flattened, timelines:summaries.map(s=>s.timeline),
         visible:baseline!.frames.every(frame=>frame.some(value=>value!==0)) };
-    },renderer);
-    expect(result.active).toEqual(['0','1','1']);
+    },{renderer,staticHeal});
+    expect(result.active).toEqual(['0','1','1','1']);
+    expect(result.timelines).toEqual(['original','original','original','sampled']);
     expect(result.flattened).toBe('1');
-    expect(result.surviving).toEqual([['GreenHpNumberTips'],['GreenHpNumberTips'],['GreenHpNumberTips']]);
-    expect(result.children).toEqual([1,1,1]);
+    expect(result.surviving).toEqual(Array.from({length:4}, () => staticHeal ? ['GreenHpNumberTips'] : []));
+    expect(result.children).toEqual([1,1,1,1]);
     expect(result.visible).toBe(true);
-    expect(result.differences).toEqual([[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]]);
+    expect(result.differences).toEqual(Array.from({length:3}, () => [0,0,0,0,0,0,0]));
   });
 }
 

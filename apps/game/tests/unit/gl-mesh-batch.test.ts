@@ -53,6 +53,14 @@ describe('effect instances', () => {
     const commands = [{ command: untinted }, { command: first }];
     expect(meshBatchEnd(commands, 0, 2, false, true)).toBe(1);
   });
+
+  test('allows a missing inverse only when the linked batch does not need it', () => {
+    const {worldToObject: _, ...objectOnly} = first;
+    const commands = [{command:objectOnly}, {command:objectOnly}];
+    expect(meshBatchEnd(commands,0,2,false,false)).toBe(2);
+    expect(meshBatchEnd(commands,0,2,true,false)).toBe(1);
+    expect(()=>writeMeshInstance(new Float32Array(4),0,['sfInverseX'],objectOnly)).toThrow('Missing worldToObject for sfInverseX');
+  });
 });
 
 describe('original effect shaders', () => {

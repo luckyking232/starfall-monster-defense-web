@@ -20,6 +20,7 @@ import { WebSettings } from './ui/web-settings';
 import { BattleWait } from './ui/battle-wait';
 import { EndlessRecordView } from './ui/endless-record-view';
 import type { UiEvent, UiStressLoadoutReport } from '../runtime/ui/protocol';
+import type { DirectDrawReceipt } from '../runtime/ui/direct-battle-port';
 import { showStartup, finishStartup, failStartup } from './app/startup';
 import './styles/main.css';
 
@@ -69,6 +70,9 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   const normalRenderer = options.get('world') === 'webgl' ? 'webgl' : 'canvas';
   const workerBattleClock = options.get('battleClock') === 'worker';
   const timeQueuedDraws = options.has('poseQueue') && options.get('ruleTelemetry') === '1';
+  const directRequested = workerBattleClock && options.get('worldPacket') === 'compact' && options.get('worldLink') === 'direct' &&
+    options.get('renderOwner') === 'worker' && options.get('publishMode') === 'step-pose' &&
+    options.get('sourceFullPackets') === '1' && options.get('sourcePosePackets') === '1' && options.get('trailHistory') === 'delta';
   const interpolate = workerBattleClock && options.get('publishSteps') === '2' && options.get('interpolate') === '1';
   const confirmedPoses = workerBattleClock && options.get('poseQueue') === 'two' &&
     options.get('publishMode') === 'step-pose' && options.get('sourceFullPackets') === '1' &&
@@ -112,7 +116,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   let activeKey = '';
   let waitingForWorld: Promise<void> = Promise.resolve();
   let waitingForCurtain: Promise<void> = Promise.resolve();
-  function prepareWorld(stageId: number): Promise<void> {
+  function prepareWorld(stageId: number, battleEpoch?: number): Promise<void> {
     const preparedGeneration = generation;
     const renderer = stress.metrics ? stressRenderer : normalRenderer;
     if (world && worldRenderer !== renderer) {
@@ -120,9 +124,15 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       world = null;
     }
     worldRenderer = renderer;
-    const prepared = world ??= createBattlefield(worldLayer,renderer === 'webgl', {restored: redrawWorld, rendered:recordWorld, fail});
+    const prepared = world ??= createBattlefield(worldLayer,renderer === 'webgl',
+      {restored:redrawWorld, rendered:recordWorld, renderedDirect:recordDirectWorld, fail});
     prepared.setEconomy(economy);
-    return prepared.prepareStage(stageId).catch(error => {
+    return prepared.prepareStage(stageId).then(async () => {
+      if (!directRequested || battleEpoch === undefined || world !== prepared || generation !== preparedGeneration) return;
+      const key = { session:client.sessionId, stageId, epoch:battleEpoch, route:preparedGeneration };
+      await prepared.bindDirect?.({ key, measured:options.get('presentProbe') === '1',
+        attach:port => client.bindDirectRender(key, port, submissionId), detach:() => client.unbindDirectRender(key) });
+    }).catch(error => {
       if (world === prepared && generation === preparedGeneration) {
         prepared.dispose();
         world = null;
@@ -172,6 +182,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     const previousKey = activeKey;
     activeKey = view.runtime.topWindow ?? '';
     if (previousKey !== activeKey) confirmedPoses?.clear();
+    world?.suspendDirect?.(activeKey !== 'MiniGameBattleUIWindow' || document.hidden || modalOpen);
     const loadingVisible = view.runtime.views.has('BattleLoadingWindow');
     loading.show(loadingVisible);
     battleWait.nativeVisible(loadingVisible);
@@ -215,6 +226,37 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   }
   interface DisplayMetadata { displaySampleId: number; displayFrame: number; poseAt: number; interpolationDelayMs: number }
   interface DrawTrace { bufferedPose?: true; drawStartedAt?: number }
+  function recordDirectWorld(receipt: DirectDrawReceipt): void {
+    if (receipt.key.route !== generation) return;
+    submissionId = Math.max(submissionId, receipt.submitId);
+    measuredEpoch = receipt.key.epoch;
+    measuredFrame = receipt.frame;
+    if (!running || stopped || document.hidden || modalOpen) return;
+    const now = receipt.at - performance.timeOrigin;
+    drewWorld = true;
+    if (receipt.paused) frameTime.reset();
+    else frameTime.rendered(now);
+    window.dispatchEvent(new CustomEvent('starfall:direct-drawn', { detail:receipt }));
+    if (!stress.metrics) return;
+    if (receipt.paused || receipt.frame <= 0 || activeKey !== 'MiniGameBattleUIWindow') {
+      stress.interrupt(now);
+      stressReport.setLive(false);
+      return;
+    }
+    const canvas = worldLayer.firstElementChild as HTMLCanvasElement | null;
+    if (!canvas) return;
+    if (receipt.stateAt !== undefined && options.get('ruleTelemetry') === '1') {
+      const { at, frame, submitId, eventSequence, visualSequence, stateAt, drawStartedAt, receivedAt, drawSequence } = receipt;
+      window.dispatchEvent(new CustomEvent('starfall:world-submit', {detail: {
+        at, frame, submitId, submissionSequence:++submissionSequence, battleEpoch:receipt.key.epoch, eventSequence, visualSequence,
+        stateAt, drawStartedAt, receivedAt, ownerDrawSequence:drawSequence,
+      }}));
+    }
+    stress.renderedCounts(now, receipt.frame, receipt.counts, {renderer:canvas.dataset['renderer'] ?? 'webgl',
+      width:canvas.width, height:canvas.height, speed:receipt.speedIndex ?? 1});
+    stressReport.setLive(true);
+    stressReport.frame(now,stress.metrics);
+  }
   function recordWorld(state: RuleState, submittedAt: number, display?: DisplayMetadata | DrawTrace): void {
     if (!running || stopped || document.hidden || modalOpen) return;
     drewWorld = true;
@@ -358,7 +400,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       waitingForCurtain = battleWait.prepare({label:'过场画面',prepare:prepareCurtain});
       waitingForWorld = Promise.all([
         waitingForCurtain,
-        battleWait.prepare({label:'战场画面',prepare:() => prepareWorld(event.stageId)}),
+        battleWait.prepare({label:'战场画面',prepare:() => prepareWorld(event.stageId,event.battleEpoch)}),
         battleWait.prepare({label:'战斗界面',prepare:() => view.runtime.prepareWindows(battleWindows)}),
         battleWait.prepare({label:'战斗音乐',prepare:() => audio.prepareMusic(),skip:() => { musicSkipped = true; }}),
       ]).then(() => {
@@ -377,6 +419,15 @@ async function bootstrap(root: HTMLElement): Promise<void> {
           if (!document.hidden && !modalOpen) scheduled = requestAnimationFrame(tick);
         }
       }).catch(fail);
+    } else if (event.name === 'direct-render-ready') {
+      if (event.key.route === generation) {
+        pendingWorld = latestWorld = undefined;
+        stopWorldFrame();
+      }
+    } else if (event.name === 'direct-render-fallback') {
+      if (event.key.route === generation) world?.disableDirect?.(event.key);
+    } else if (event.name === 'world-direct-published') {
+      if (!event.packetKind) view.setTransitionTimeScale(event.paused ? 0 : event.speedIndex ?? 1);
     } else if (event.name === 'world') {
       if (event.stateAt !== undefined) {
         if (event.battleEpoch !== measuredEpoch || event.state.fixedFrame !== measuredFrame) submissionId++;
@@ -469,6 +520,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     stressSummary: () => stress.summary(),
     modalChanged(open) {
       modalOpen = open;
+      world?.suspendDirect?.(open || document.hidden || activeKey !== 'MiniGameBattleUIWindow');
       if (workerBattleClock) syncWorkerEnvironment();
       else if (open && running) clock.suspend(performance.now(), activeKey === 'MiniGameBattleUIWindow');
       uiLayer.inert = open;
@@ -517,6 +569,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   document.addEventListener('visibilitychange',() => {
     if (stopped) return;
     clockEpoch++;
+    world?.suspendDirect?.(document.hidden || modalOpen || activeKey !== 'MiniGameBattleUIWindow');
     view.setPaused(document.hidden || modalOpen);
     cancelAnimationFrame(scheduled);
     stopWorldFrame();

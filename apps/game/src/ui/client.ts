@@ -11,6 +11,7 @@ import { BattleSourcePoseDecoder } from '../../runtime/ui/battle-source-pose-wir
 import type { RuleState } from '../engine/protocol';
 import type { BattlePublishMode, BattlePublishSteps } from '../platform/foreground-clock';
 import { BattleVisualJournal } from '../../runtime/ui/battle-visual-history';
+import { sameDirectBattle, type DirectBattleKey } from '../../runtime/ui/direct-battle-port';
 import { STAGES } from '../content/stages';
 import { isEndlessStorageEvent, isProgressStorageEvent, ProgressStore, type StorageLike } from '../platform/progress';
 import { localEventKey, scopedStorage } from '../platform/channel';
@@ -65,6 +66,7 @@ export class OriginalUiClient {
   private stepPoseDecoder: BattleStepPoseDecoder | undefined;
   private sourcePoseDecoder: BattleSourcePoseDecoder | undefined;
   private pendingPacketState: RuleState | undefined;
+  private directHandshake: { key: DirectBattleKey; finish: (ready: boolean) => void } | undefined;
   private workerBattleClock = false;
   private progressSlotId = '';
   private endlessRun: { runId: string; slotId: string } | null = null;
@@ -97,6 +99,26 @@ export class OriginalUiClient {
 
   get sessionId(): string {
     return this.session;
+  }
+
+  bindDirectRender(key: DirectBattleKey, port: MessagePort, submitSeed: number): Promise<boolean> {
+    this.directHandshake?.finish(false);
+    if (this.closed || key.session !== this.session) { port.close(); return Promise.resolve(false); }
+    return new Promise(resolve => {
+      const timer = setTimeout(() => this.unbindDirectRender(key), 1500);
+      const finish = (ready: boolean) => {
+        clearTimeout(timer);
+        this.directHandshake = undefined;
+        resolve(ready);
+      };
+      this.directHandshake = { key, finish };
+      this.worker.postMessage({ protocol:UI_PROTOCOL, type:'bind-direct-render', key, port, submitSeed }, [port]);
+    });
+  }
+
+  unbindDirectRender(key: DirectBattleKey): void {
+    if (this.directHandshake && sameDirectBattle(this.directHandshake.key, key)) this.directHandshake.finish(false);
+    if (!this.closed) this.worker.postMessage({ protocol:UI_PROTOCOL, type:'unbind-direct-render', key });
   }
 
   endlessRecords() {
@@ -199,7 +221,16 @@ export class OriginalUiClient {
     }
     if (message.type === 'event' && this.session && this.progressSlotId) {
       const event = message.event;
-      if (event.name === 'visual-history') {
+      if (event.name === 'direct-render-ready' || event.name === 'direct-render-fallback') {
+        if (this.directHandshake && sameDirectBattle(this.directHandshake.key, event.key)) {
+          this.directHandshake.finish(event.name === 'direct-render-ready');
+        }
+      } else if (event.name === 'visual-history-reset') {
+        if (event.battleEpoch === this.activeBattleEpoch) {
+          this.visualJournal = new BattleVisualJournal(event.baseSequence);
+          this.sourcePoseDecoder = undefined;
+        }
+      } else if (event.name === 'visual-history') {
         if (event.battleEpoch === this.activeBattleEpoch) (this.visualJournal ??= new BattleVisualJournal()).append(event.events);
       } else if (event.name === 'clear-earned' && !this.stress) {
         const saved = this.progressStore.commitClear(event.stageId, this.progressSlotId, event.assisted ? 'assisted' : 'natural');
@@ -238,6 +269,7 @@ export class OriginalUiClient {
   }
 
   private fail(error: Error): void {
+    this.directHandshake?.finish(false);
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
     this.closed = true;
@@ -290,7 +322,10 @@ export class OriginalUiClient {
         new URLSearchParams(window.location.search).get('damageCommands') === '1'),
       linearCatapult: query?.get('linearCatapult') === '1',
       annisiCenterSnapshot: query?.get('annisiCenterSnapshot') === '1',
+      buffTargetUidSnapshot: query?.get('buffTargetUidSnapshot') === '1',
+      emptyTargetClear: query?.get('emptyTargetClear') === '1',
       scalarRangeGeometry: query?.get('rangeGeometry') === 'scalar',
+      linkedBuffLedger: query?.get('buffLedger') === 'linked',
       leanUnitMaintenance: query?.get('unitMaintenance') === 'lean',
       weakSummonStorage: query?.get('summonStorage') === 'weak',
       buffDispatch: query?.get('buffDispatch') === 'indexed' ? 'indexed' : 'original',
@@ -300,6 +335,7 @@ export class OriginalUiClient {
       audioImpactRepeats: query?.get('audioImpactRepeats') === '1',
       worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacketPool') === '1'),
+      directBattleRender: query?.get('worldLink') === 'direct',
       activityStartStamp: options.activityStartStamp,
       serverNowStamp: options.serverNowStamp,
       clearedStageIds: progress.clearedStageIds,
@@ -354,6 +390,7 @@ export class OriginalUiClient {
 
   async dispose(): Promise<void> {
     if (this.closed) return;
+    this.directHandshake?.finish(false);
     try {
       await this.request('dispose', {});
     } finally {

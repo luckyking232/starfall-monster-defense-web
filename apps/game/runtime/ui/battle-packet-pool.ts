@@ -36,4 +36,8 @@ export class BattlePacketPool {
     this.free.push(packet);
     return true;
   }
+
+  abandon(leaseId: number): void {
+    this.outstanding.delete(leaseId);
+  }
 }

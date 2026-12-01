@@ -1,5 +1,5 @@
 import { createOriginalUiHost, type OriginalUiHost } from './host';
-import { UI_PROTOCOL, type UiClientRequest, type UiHostMessage } from './protocol';
+import { UI_PROTOCOL, type UiClientRequest, type UiDirectRenderRequest, type UiHostMessage } from './protocol';
 import { MessageWake } from './worker-wake';
 import { AudioImpactTransport } from './audio-impact-transport';
 
@@ -80,7 +80,7 @@ function validStamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-async function handle(message: Exclude<UiClientRequest, { type: 'return-world-packet' }>): Promise<void> {
+async function handle(message: Exclude<UiClientRequest, { type: 'return-world-packet' } | UiDirectRenderRequest>): Promise<void> {
   if (message?.protocol !== UI_PROTOCOL) return;
   const { type, requestId } = message;
   try {
@@ -136,14 +136,18 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         damageCommands: message.damageCommands === true,
         linearCatapult: message.linearCatapult === true,
         annisiCenterSnapshot: message.annisiCenterSnapshot === true,
+        buffTargetUidSnapshot: message.buffTargetUidSnapshot === true,
         scalarRangeGeometry: message.scalarRangeGeometry === true,
+        linkedBuffLedger: message.linkedBuffLedger === true,
         leanUnitMaintenance: message.leanUnitMaintenance === true,
+        emptyTargetClear: message.emptyTargetClear === true,
         weakSummonStorage: message.weakSummonStorage === true,
         buffDispatch: message.buffDispatch === 'indexed' ? 'indexed' : 'original',
         compactWorldPackets: message.compactWorldPackets === true,
         serializedVisuals: message.compactWorldPackets === true,
         trailHistoryDelta: message.trailHistoryDelta === true,
         worldPacketPool: message.worldPacketPool === true,
+        directBattleRender: message.directBattleRender === true,
       });
       await host.init(requestId);
       return;
@@ -194,5 +198,13 @@ scope.onmessage = (event) => {
   const message = event.data as UiClientRequest;
   if (message?.type === 'return-world-packet') {
     if (message.protocol === UI_PROTOCOL) host?.returnWorldPacket(message.session, message.leaseId, message.packet);
+  } else if (message?.type === 'bind-direct-render' || message?.type === 'unbind-direct-render') {
+    enqueue(async () => {
+      if (message.protocol !== UI_PROTOCOL) return;
+      if (message.type === 'bind-direct-render') {
+        if (host) host.bindDirectRender(message.key, message.port, message.submitSeed);
+        else message.port.close();
+      } else host?.unbindDirectRender(message.key);
+    });
   } else enqueue(() => handle(message));
 };

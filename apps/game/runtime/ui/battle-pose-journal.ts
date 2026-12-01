@@ -112,6 +112,7 @@ local function newPoseJournal(starts, originalOwners, audit)
   local function isDestroyed() return false end
   return {
     model=modelChanged,unit=unitChanged,bullet=bulletChanged,capture=capture,
+    clearPending=function() pendingUnits,pendingBullets,pendingModels,pendingEffects={},{},{},{} end,
     counters=function(reset)
       local previous=counters
       if reset then counters=newCounters() end

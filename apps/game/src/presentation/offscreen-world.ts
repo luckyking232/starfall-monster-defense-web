@@ -1,5 +1,6 @@
 import type { RuleState } from '../engine/protocol';
 import { takeBattleRenderTransfer } from '../../runtime/ui/battle-packet';
+import { sameDirectBattle, type DirectBattleKey, type DirectDrawReceipt } from '../../runtime/ui/direct-battle-port';
 import { NativeBattlefield } from './native-world';
 import { createOffscreenBattleOwner } from './offscreen-battle-owner';
 import { takeBattleTrailFrames } from './battle-trail-frames';
@@ -9,12 +10,23 @@ interface BattlefieldCallbacks {
   restored(): void;
   fail(reason: unknown): void;
   rendered?(state: RuleState, submittedAt: number): void;
+  renderedDirect?(receipt: DirectDrawReceipt): void;
+}
+
+interface DirectOwnerBinding {
+  key: DirectBattleKey;
+  measured: boolean;
+  attach(port: MessagePort): Promise<boolean>;
+  detach(): void;
 }
 
 export interface Battlefield {
   readonly asynchronous?: boolean;
   setEconomy(enabled: boolean): void;
   prepareStage(stageId: number): Promise<void>;
+  bindDirect?(binding: DirectOwnerBinding): Promise<void>;
+  disableDirect?(key: DirectBattleKey): void;
+  suspendDirect?(suspended: boolean): void;
   remember?(state: RuleState): void;
   render(state: RuleState, markerId?: number, authoritativeState?: RuleState): boolean;
   reset(): void;
@@ -56,10 +68,12 @@ class OffscreenBattlefield implements Battlefield {
   private stage: number | undefined;
   private economy = false;
   private disposed = false;
+  private direct: DirectOwnerBinding | undefined;
 
   constructor(private readonly parent: HTMLElement, owner: RenderOwner, batchEffects: boolean,
     private readonly callbacks: BattlefieldCallbacks) {
     const { canvas } = this;
+    const query = new URLSearchParams(location.search);
     canvas.width = 1334;
     canvas.height = 750;
     canvas.style.cssText = 'width:100%;height:100%;display:block';
@@ -67,6 +81,10 @@ class OffscreenBattlefield implements Battlefield {
     canvas.dataset['renderer'] = 'webgl';
     canvas.dataset['renderOwner'] = owner;
     canvas.dataset['effectBatching'] = 'legacy';
+    const particleAgeCache = query.get('particleAgeCache') === '1';
+    const omitUnusedEffectInverse = query.get('effectInverse') === 'linked';
+    canvas.dataset['particleAgeCache'] = particleAgeCache ? '1' : '0';
+    canvas.dataset['effectInverse'] = omitUnusedEffectInverse ? 'linked' : 'full';
     const surface = canvas.transferControlToOffscreen();
     this.transport = connect(owner, this.receive, reason => { void this.recover(reason); });
     const post = (message: BattleRenderRequest, transfer?: Transferable[]) => {
@@ -80,7 +98,7 @@ class OffscreenBattlefield implements Battlefield {
     this.channel = new BattleRenderChannel(post, (state, at) => this.callbacks.rendered?.(state, at));
     try {
       this.transport.postMessage({ kind: 'init', surface, baseUrl: document.baseURI, batchEffects,
-        preferWebGL2:new URLSearchParams(location.search).get('worldApi') === 'webgl2' }, [surface]);
+        preferWebGL2:query.get('worldApi') === 'webgl2', particleAgeCache, omitUnusedEffectInverse }, [surface]);
       parent.replaceChildren(canvas);
     } catch (error) {
       this.transport.close();
@@ -109,9 +127,47 @@ class OffscreenBattlefield implements Battlefield {
     } catch (reason) { await this.recover(reason); }
   }
 
+  async bindDirect(binding: DirectOwnerBinding): Promise<void> {
+    if (this.disposed || this.fallback || this.stage !== binding.key.stageId) return;
+    this.stopDirect();
+    this.direct = binding;
+    const { port1, port2 } = new MessageChannel();
+    try {
+      this.transport.postMessage({ kind:'direct-port', key:binding.key, measured:binding.measured, port:port2 }, [port2]);
+      if (!await binding.attach(port1) && this.direct === binding) await this.recover(new Error('Direct source connection unavailable'));
+    } catch {
+      port1.close();
+      port2.close();
+      if (this.direct === binding) await this.recover(new Error('Could not transfer the direct source port'));
+    }
+  }
+
+  disableDirect(key: DirectBattleKey): void {
+    if (this.direct && sameDirectBattle(this.direct.key, key)) void this.recover(new Error('Direct source connection failed'));
+  }
+
+  suspendDirect(suspended: boolean): void {
+    if (!this.direct || this.fallback) return;
+    try { this.transport.postMessage({kind:'direct-suspend',key:this.direct.key,suspended}); }
+    catch (reason) { void this.recover(reason); }
+  }
+
+  private stopDirect(): void {
+    const binding = this.direct;
+    this.direct = undefined;
+    if (!binding) return;
+    binding.detach();
+    if (!this.fallback) {
+      try { this.transport.postMessage({ kind:'retire-direct', key:binding.key }); }
+      catch { /* The source already reverts when its detach reaches the rules Worker. */ }
+    }
+    this.canvas.dataset['worldLink'] = 'relayed';
+  }
+
   render(state: RuleState, markerId?: number): boolean {
     if (this.disposed) return false;
     if (this.fallback) return this.fallback.render(state);
+    if (this.direct) return false;
     const measure = this.canvas.dataset['presentationMarker'] !== undefined;
     const transfer = takeBattleRenderTransfer(state);
     this.channel.render(state, measure ? markerId : undefined, transfer?.packet, takeBattleTrailFrames(state), transfer);
@@ -119,10 +175,11 @@ class OffscreenBattlefield implements Battlefield {
   }
 
   remember(state: RuleState): void {
-    if (!this.fallback) this.channel.remember(state);
+    if (!this.fallback && !this.direct) this.channel.remember(state);
   }
 
   reset(): void {
+    this.stopDirect();
     this.stage = undefined;
     if (this.fallback) this.fallback.reset();
     else this.channel.reset();
@@ -131,6 +188,7 @@ class OffscreenBattlefield implements Battlefield {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopDirect();
     this.channel.close();
     this.transport.close();
     this.fallback?.dispose();
@@ -139,6 +197,14 @@ class OffscreenBattlefield implements Battlefield {
 
   private readonly receive = (reply: BattleRenderReply) => {
     if (this.disposed || this.fallback) return;
+    if (reply.kind === 'direct-drawn') {
+      if (this.direct && sameDirectBattle(this.direct.key, reply.receipt.key)) {
+        this.canvas.dataset['worldLink'] = 'direct';
+        this.canvas.dataset['worldTransport'] = 'compact';
+        this.callbacks.renderedDirect?.(reply.receipt);
+      }
+      return;
+    }
     if ((reply.kind === 'prepared' || reply.kind === 'restored') && reply.api) this.canvas.dataset['worldApi'] = reply.api;
     if (reply.kind === 'failed') void this.recover(new Error(reply.message));
     else if (reply.kind === 'restored') {
@@ -149,9 +215,11 @@ class OffscreenBattlefield implements Battlefield {
 
   private recover(reason: unknown): Promise<void> | undefined {
     if (this.disposed || this.fallback) return this.fallbackLoad;
+    const wasDirect = this.direct !== undefined;
+    this.stopDirect();
     this.channel.close(reason instanceof Error ? reason : new Error(String(reason)));
     this.transport.close();
-    const world = this.fallback = new NativeBattlefield(this.parent, false, this.callbacks);
+    const world = this.fallback = new NativeBattlefield(this.parent, wasDirect, this.callbacks);
     world.setEconomy(this.economy);
     const stage = this.stage;
     this.fallbackLoad = (stage === undefined ? Promise.resolve() : world.prepareStage(stage)).then(() => {

@@ -1,6 +1,6 @@
 import { RULES_FPS, type RuleState } from '../engine/protocol';
 import type { UiOp } from '../../runtime/ui/protocol';
-import { StressMetrics, type StressConfig, type StressSummary } from './stress-metrics';
+import { StressMetrics, type StressConfig, type StressCounts, type StressSummary } from './stress-metrics';
 
 const damageTips = new Set(['NormalHitNumberTips','CritHitNumberTips','GreenHpNumberTips']);
 export type StressRunSummary = StressSummary & { gameSeconds: number };
@@ -30,12 +30,17 @@ export class StressSession {
 
   rendered(time: number, state: RuleState, config: StressConfig): void {
     if (!this.metrics) return;
-    if (this.lastRuleFrame !== undefined) this.advancedFrames += Math.max(0, state.fixedFrame - this.lastRuleFrame);
-    this.lastRuleFrame = state.fixedFrame;
     let opponents = 0;
     for (const unit of state.units) if (unit.camp === 2) opponents++; // Original BATTLE_CAMP_FLAG.RIGHT
-    this.metrics.rendered(time,{opponents,projectiles:state.bullets?.length ?? 0,
-      effects:state.effects?.length ?? 0,hurtNumbers:this.emitted},config);
+    this.renderedCounts(time, state.fixedFrame, { opponents, projectiles:state.bullets?.length ?? 0,
+      effects:state.effects?.length ?? 0 }, config);
+  }
+
+  renderedCounts(time: number, frame: number, counts: Omit<StressCounts, 'hurtNumbers'>, config: StressConfig): void {
+    if (!this.metrics) return;
+    if (this.lastRuleFrame !== undefined) this.advancedFrames += Math.max(0, frame - this.lastRuleFrame);
+    this.lastRuleFrame = frame;
+    this.metrics.rendered(time, { ...counts, hurtNumbers:this.emitted }, config);
     this.emitted = 0;
   }
 

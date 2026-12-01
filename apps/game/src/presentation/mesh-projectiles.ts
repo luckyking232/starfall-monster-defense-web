@@ -1,5 +1,6 @@
 import { GlMeshRenderer, loadBattleImage, type BattleImage, type GlMeshTexture } from './gl-mesh';
 import { GlContextLost, GlContextRecovery } from './gl-context';
+import { stripUnusedEffectNormal } from './effect-shader';
 import type { NativeModel } from './native-world';
 import type { Point3 } from './orthographic';
 import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample, type ParticleSpawnCache } from './particle-sampling';
@@ -55,7 +56,8 @@ interface Catalog {
 }
 
 interface Layer { order: number; depth: number; additive: boolean; command: Draw }
-interface MatrixPose { pose: ArrayLike<number>; inverse: ArrayLike<number> }
+interface DrawPose { pose: ArrayLike<number>; inverse: ArrayLike<number> | undefined }
+interface MatrixPose extends DrawPose { inverse: ArrayLike<number> }
 interface LayerPose extends MatrixPose { billboardLengths: Vec3 | undefined; spawns?: ParticleSpawnCache }
 interface CachedWorldPose {
   source: readonly SourceLayer[];
@@ -150,13 +152,16 @@ function projection(source: EffectCamera, width: number, height: number) {
   return multiply(perspective, source.view);
 }
 
-function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3): MatrixPose {
+function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3): MatrixPose;
+function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot: Vec3 | undefined, needsWorldToObject: boolean): DrawPose;
+function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3, needsWorldToObject = true): DrawPose {
   const [sx,sy,sz] = scale;
   const [axisX,axisY,axisZ] = rotationAxes(rotation);
   const [x,y,z] = pivot ? position.map((value, axis) => value +
     axisX[axis]! * sx * pivot[0] + axisY[axis]! * sy * pivot[1] + axisZ[axis]! * sz * pivot[2]) as Vec3 : position;
   const pose = [axisX[0]*sx,axisX[1]*sx,axisX[2]*sx,0,
     axisY[0]*sy,axisY[1]*sy,axisY[2]*sy,0, axisZ[0]*sz,axisZ[1]*sz,axisZ[2]*sz,0, x,y,z,1];
+  if (!needsWorldToObject) return { pose, inverse: undefined };
   const inverse = [axisX[0]/sx,axisY[0]/sy,axisZ[0]/sz,0, axisX[1]/sx,axisY[1]/sy,axisZ[1]/sz,0,
     axisX[2]/sx,axisY[2]/sy,axisZ[2]/sz,0,
     -(x*axisX[0]+y*axisX[1]+z*axisX[2])/sx, -(x*axisY[0]+y*axisY[1]+z*axisY[2])/sy,
@@ -192,7 +197,7 @@ function samePoint(a: Point3, b: Point3): boolean {
 }
 
 function drawPose(layer: SourceLayer, world: MatrixPose, sample: ParticleSample, delta: Vec3,
-  billboardLengths?: Vec3): MatrixPose {
+  needsWorldToObject: boolean, billboardLengths?: Vec3): DrawPose {
   const worldPosition = applyPoint(world.pose, sample.position);
   for (let i = 0; i < 3; i++) worldPosition[i] = worldPosition[i]! + delta[i]!;
   if (billboardLengths) {
@@ -204,11 +209,12 @@ function drawPose(layer: SourceLayer, world: MatrixPose, sample: ParticleSample,
       size[1] *= Math.max(1, layer.lengthScale ?? 1) + Math.hypot(dx, dy) * (layer.velocityScale ?? 0);
       if (dx || dy) rotation[2] += Math.atan2(dy, dx) - Math.PI / 2;
     }
-    return transform(worldPosition, size, rotation, layer.pivotOffset);
+    return transform(worldPosition, size, rotation, layer.pivotOffset, needsWorldToObject);
   }
-  const local = transform(sample.position, sample.size, sample.rotation, layer.pivotOffset);
+  const local = transform(sample.position, sample.size, sample.rotation, layer.pivotOffset, needsWorldToObject);
   const pose = multiply(world.pose, local.pose);
   translate(pose, delta);
+  if (!local.inverse) return { pose, inverse: undefined };
   const inverse = multiply(local.inverse, world.inverse);
   const translation = applyPoint(inverse, delta);
   for (let i = 0; i < 3; i++) inverse[12 + i] = 2 * inverse[12 + i]! - translation[i]!;
@@ -252,7 +258,8 @@ export class MeshProjectiles {
   constructor(width: number, height: number, private readonly group: 'battle' | 'loading',
     private readonly callbacks: {restored?: () => void; fail: (reason: unknown) => void},
     private readonly canvas: HTMLCanvasElement | OffscreenCanvas = document.createElement('canvas'),
-    private readonly batchEffects = false, private readonly preferWebGL2 = false, shareParticleAges = false) {
+    private readonly batchEffects = false, private readonly preferWebGL2 = false, shareParticleAges = false,
+    private readonly omitUnusedEffectInverse = false) {
     this.canvas.width = width;
     this.canvas.height = height;
     this.ageSamples = shareParticleAges ? new ParticleAgeCache() : undefined;
@@ -359,7 +366,8 @@ export class MeshProjectiles {
       if (dst === 1) additive.add(key);
       const cull = material.cull === 1 ? 'front' : material.cull === 2 ? 'back' : undefined;
       const ready = await renderer.createMaterial({
-        vertexShader: program.vertex, fragmentShader: program.fragment, textures: materialTextures(catalog, key),
+        vertexShader: this.omitUnusedEffectInverse ? stripUnusedEffectNormal(program.vertex, program.fragment) : program.vertex,
+        fragmentShader: program.fragment, textures: materialTextures(catalog, key),
         uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
           _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
         blend: { src: blend[src]!, dst: blend[dst]! },
@@ -442,7 +450,7 @@ export class MeshProjectiles {
       const age = model.age ?? 0;
       for (const [index, layer] of layers.entries()) {
         const world = poses[index]!;
-        const command = (mesh: string, material: string, pose: MatrixPose, color: number[], particle?: ParticleSample) => {
+        const command = (mesh: string, material: string, pose: DrawPose, color: number[], particle?: ParticleSample) => {
           draws.push({ order: model.order + layer.order, depth: pose.pose[14]! + (layer.sortingFudge ?? 0),
             additive: additive.has(material),
             command: { mesh: meshes.get(mesh)!, material: materials.get(material)!,
@@ -457,6 +465,9 @@ export class MeshProjectiles {
           command(layer.mesh, layer.material, world, layer.color);
           continue;
         }
+        const needsWorldToObject = !this.omitUnusedEffectInverse || materials.get(layer.material)?.needsWorldToObject !== false;
+        const trailNeedsWorldToObject = !this.omitUnusedEffectInverse || !layer.trailMaterial ||
+          materials.get(layer.trailMaterial)?.needsWorldToObject !== false;
         const instance = model.instance ?? 0;
         const samples = this.ageSamples ? this.ageSamples.sample(layer, emitter, layer.color, age, instance, index, world.spawns) :
           particleSamples(emitter, layer.color, age, instance, index, world.spawns);
@@ -465,7 +476,7 @@ export class MeshProjectiles {
           const old = emitter.world ? positionBehind(history, sample.emittedAt) : model.position;
           const delta: Vec3 = [old.x - x, old.y - y, old.z - z];
           if (layer.mode !== 5) command(layer.mesh, layer.material,
-            drawPose(layer, world, sample, delta, world.billboardLengths), sample.color, sample);
+            drawPose(layer, world, sample, delta, needsWorldToObject, world.billboardLengths), sample.color, sample);
           if (!emitter.trail || !layer.trailMesh || !layer.trailMaterial) continue;
           const duration = evaluateCurve(emitter.trail.life, 0);
           const back = positionBehind(history, age - duration);
@@ -474,7 +485,8 @@ export class MeshProjectiles {
           if (!distance) continue;
           const width = Math.abs(sy) * sample.size[0] * evaluateCurve(emitter.trail.width, 0);
           const head = applyPoint(world.pose, origin);
-          const tail = transform([head[0]-dx,head[1]-dy,head[2]], [distance,width,1], [0,0,Math.atan2(dy,dx)]);
+          const tail = transform([head[0]-dx,head[1]-dy,head[2]], [distance,width,1], [0,0,Math.atan2(dy,dx)],
+            undefined, trailNeedsWorldToObject);
           command(layer.trailMesh, layer.trailMaterial, tail, sample.color);
         }
       }

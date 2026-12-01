@@ -86,7 +86,8 @@ function loadStage(stageId: number, offscreen = false): Promise<StageResources> 
     }));
     const frames = new Map<string,BattleImage>();
     await Promise.all([...files].map(async (file) => {
-      frames.set(file,await loadBattleImage(new URL(file,base()).href, offscreen));
+      // Match the DOM image's premultiplied pixels before painting the 2D atlas.
+      frames.set(file,await loadBattleImage(new URL(file,base()).href, offscreen, 'premultiply'));
     }));
     return { players, frames };
   });
@@ -135,7 +136,9 @@ export class NativeBattlefield {
     private readonly surface?: OffscreenCanvas, batchEffects?: boolean,
     private readonly preferWebGL2 = new URLSearchParams(location.search).get('worldApi') === 'webgl2',
     private readonly shareParticleAges = !surface && merged && typeof location !== 'undefined' &&
-      new URLSearchParams(location.search).get('particleAgeCache') === '1') {
+      new URLSearchParams(location.search).get('particleAgeCache') === '1',
+    private readonly omitUnusedEffectInverse = !surface && merged && typeof location !== 'undefined' &&
+      new URLSearchParams(location.search).get('effectInverse') === 'linked') {
     this.batchEffects = batchEffects ?? (merged && new URLSearchParams(location.search).get('worldBatch') !== '0');
     this.ready = this.prepareRenderer(merged);
     if (surface) void this.ready.catch(callbacks.fail);
@@ -195,6 +198,7 @@ export class NativeBattlefield {
       canvas.dataset['renderer'] = merged ? 'webgl' : 'canvas';
       canvas.dataset['effectBatching'] = 'legacy';
       canvas.dataset['particleAgeCache'] = merged && this.shareParticleAges ? '1' : '0';
+      canvas.dataset['effectInverse'] = merged && this.omitUnusedEffectInverse ? 'linked' : 'full';
     }
     this.canvas = canvas;
     try {
@@ -204,7 +208,8 @@ export class NativeBattlefield {
         this.context = context;
       }
       this.effects = new MeshProjectiles(canvas.width, canvas.height, 'battle', this.callbacks,
-        merged ? canvas : undefined, merged && this.batchEffects, merged && this.preferWebGL2, merged && this.shareParticleAges);
+        merged ? canvas : undefined, merged && this.batchEffects, merged && this.preferWebGL2, merged && this.shareParticleAges,
+        merged && this.omitUnusedEffectInverse);
       if (isDomCanvas(canvas)) this.parent?.replaceChildren(canvas);
     } catch (error) {
       this.disposeGraphics();
