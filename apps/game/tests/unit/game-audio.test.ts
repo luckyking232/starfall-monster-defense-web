@@ -248,6 +248,55 @@ describe('GameAudio', () => {
     }
   });
 
+  it('limits Annisi’s freeze cue to three voices when 36 enemies freeze on one frame', async () => {
+    const context = new TestContext();
+    const document = Object.assign(new TestDocument(), { baseURI: 'http://game.test/' });
+    const fetch = vi.fn(async (_url: URL) => new Response(new ArrayBuffer(8)));
+    vi.stubGlobal('document', document);
+    vi.stubGlobal('AudioContext', function () { return context; });
+    vi.stubGlobal('fetch', fetch);
+    const audio = new BattleAudio();
+    const path = 'event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000118_tianfu';
+    try {
+      document.dispatchEvent(new Event('pointerdown'));
+      await vi.waitFor(() => expect(context.state).toBe('running'));
+      for (let id = 507; id <= 542; id++) {
+        audio.handle({ name: 'audio-play', id, kind: 'sfx', path, frame: 3333, emitter: id + 400 });
+      }
+      await vi.waitFor(() => expect(context.sources).not.toHaveLength(0));
+      expect(context.sources).toHaveLength(3);
+      const starts = context.sources.map(source => source.start.mock.calls[0]);
+      expect(starts).toEqual(Array.from({ length: 3 }, () => [0.01, 0, 156124 / 48000]));
+      expect(String(fetch.mock.calls[0]?.[0])).toContain('20_MiniGame022_10000118_tianfu.wav');
+      expect(fetch).toHaveBeenCalledOnce();
+      audio.handle({ name: 'audio-stop', id: 542 });
+      expect(context.sources.every(source => source.stop.mock.calls.length === 0)).toBe(true);
+
+      for (const source of context.sources) source.onended?.(new Event('ended'));
+      context.clock.mockReturnValue(6);
+      audio.handle({ name: 'audio-play', id: 543, kind: 'sfx', path, frame: 3513, emitter: 746 });
+      await vi.waitFor(() => expect(context.sources).toHaveLength(4));
+      expect(context.sources[3]?.start).toHaveBeenCalledWith(6.01, 0, 156124 / 48000);
+    } finally {
+      audio.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('applies a configured voice limit across adjacent frames at the new onset', async () => {
+    const { audio, context } = createAudio();
+    await audio.unlock();
+    for (let id = 1; id <= 4; id++) {
+      await audio.play({ ...chime(id), frame: id === 4 ? 2 : 1, impactFamily: 'freeze', maxInstances: 3 });
+    }
+    expect(context.sources).toHaveLength(4);
+    const nextOnset = context.sources[3]?.start.mock.calls[0]?.[0];
+    expect(nextOnset).toBeCloseTo(0.01 + 1 / 30);
+    expect(context.sources[0]?.stop).toHaveBeenCalledExactlyOnceWith(nextOnset);
+    expect(context.sources.slice(1).every(source => source.stop.mock.calls.length === 0)).toBe(true);
+    await audio.dispose();
+  });
+
   it('stops a loop by its original stop cue before decode and by id after it starts', async () => {
     const context = new TestContext();
     const document = Object.assign(new TestDocument(), { baseURI: 'http://game.test/' });

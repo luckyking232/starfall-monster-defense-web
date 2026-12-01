@@ -4,7 +4,7 @@ import type { UiEvent } from '../../runtime/ui/protocol';
 import { GameAudio, type GameAudioMusicCue } from './game-audio';
 
 interface Sample { file:string; offset:number; weight:number }
-interface EventCue { samples?:Sample[]; duration?:number; loop?:number[]; stop?:string }
+interface EventCue { samples?:Sample[]; duration?:number; loop?:number[]; stop?:string; maxInstances?:number }
 const effects: Record<string,EventCue> = evidence.effects;
 const hz=evidence.clockHz;
 const asset=(file:string)=>assetUrl('audio/'+file).href;
@@ -57,11 +57,12 @@ export class BattleAudio {
       ids.add(event.id);
       this.loops.set(event.path,ids);
     }
-    // Hit events use the target model as their emitter, so their original cue
-    // path identifies the attack sound shared by all targets of the impact.
+    // Original hits and freeze use each target as the emitter. The cue path
+    // identifies the shared sound and its playback limit.
     void this.player.play({id:event.id,url:asset(sample.file),kind:'sfx',sourceOffsetSeconds:sample.offset/hz,
       ...(event.frame !== undefined ? {frame:event.frame} : {}),
-      ...(!cue.loop && event.path.endsWith('_hit') ? {impactFamily:event.path} : {}),
+      ...(!cue.loop && (cue.maxInstances !== undefined || event.path.endsWith('_hit')) ? {impactFamily:event.path} : {}),
+      ...(cue.maxInstances !== undefined ? {maxInstances:cue.maxInstances} : {}),
       ...(cue.duration ? {durationSeconds:cue.duration/hz} : {}),
       ...(cue.loop ? {loop:true,loopStartSeconds:(cue.loop[0]!+sample.offset)/hz,loopEndSeconds:(cue.loop[1]!+sample.offset)/hz} : {})}).catch(this.report);
   }
