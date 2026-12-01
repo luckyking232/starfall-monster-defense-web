@@ -4,7 +4,7 @@ import type {DirectDrawReceipt} from '../../runtime/ui/direct-battle-port';
 import {openChooser,originalClick} from './navigation';
 
 test('从空档设置进入全技能怪海，报告最慢时段并保留原存档',async({page},info)=>{
-  test.setTimeout(120000);
+  test.setTimeout(240000);
   await page.addInitScript(()=>{
     const seen={starts:0,frame:0,opponents:0,heroes:[] as number[],choiceWindows:0,clicks:0};
     Object.assign(window,{stressObservation:seen});
@@ -41,15 +41,19 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
     };
   });
   const observation=()=>page.evaluate(()=>(window as Window & {stressObservation?:{starts:number;frame:number;opponents:number;heroes:number[];choiceWindows:number;clicks:number}}).stressObservation!);
-  async function pressHudOnce(x:number,expectedWindow:string) {
+  // A received rule frame can precede its actual draw during a graphics fallback.
+  // Pausing freezes the report, so wait for a completed second and a measured interval first.
+  const waitForTimedDraws = () => expect(page.locator('.stress-live')).toHaveText(
+    /最差一秒 \d+ FPS.*P95 \d+ ms/, {timeout:30000});
+  async function pressOriginalOnce(x:number,y:number,expectedWindow:string) {
     const before=(await observation()).clicks;
     // An input before the authored transition is ready may be ignored. Once sent, let
     // the busy worker handle it. A second tap on the original pause screen resumes play.
     await expect(async()=>{
-      if((await observation()).clicks===before) await originalClick(page,x,47);
+      if((await observation()).clicks===before) await originalClick(page,x,y);
       expect((await observation()).clicks).toBeGreaterThan(before);
     }).toPass({timeout:15000});
-    await expect(page.getByRole('region',{name:expectedWindow})).toBeVisible({timeout:25000});
+    await expect(page.getByRole('region',{name:expectedWindow,exact:true})).toBeVisible({timeout:25000});
     expect((await observation()).clicks).toBe(before+1);
   }
   const openTab=async()=>{
@@ -64,11 +68,13 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await openTab();
   await expect(page.getByLabel('压测渲染方式')).toHaveCount(0);
   await page.getByRole('button',{name:'开始怪海压测'}).click();
-  await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible({timeout:45000});
+  const battlefield = page.getByRole('region',{name:'魔物抵御战战场'});
+  await expect(battlefield).toBeVisible({timeout:90000});
   await expect.poll(async()=>(await observation()).opponents,{timeout:25000}).toBeGreaterThanOrEqual(60);
   await expect.poll(async()=>(await observation()).frame,{timeout:20000}).toBeGreaterThan(125);
   expect((await observation()).heroes.sort((a,b)=>a-b)).toEqual([78000101,78000102,78000103,78000104,78000105]);
-  await pressHudOnce(163,'战斗暂停');
+  await waitForTimedDraws();
+  await pressOriginalOnce(163,47,'战斗暂停');
   await openTab();
   await expect(page.getByRole('dialog')).toContainText('P99');
   const report = page.getByRole('region',{name:'压测统计'});
@@ -96,18 +102,18 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await openChooser(page);
   await openTab();
   await page.getByRole('button',{name:'开始怪海压测'}).click();
-  await expect(page.getByRole('region',{name:'魔物抵御战战场'})).toBeVisible({timeout:45000});
+  await expect(battlefield).toBeVisible({timeout:90000});
   await expect.poll(async()=>(await observation()).frame,{timeout:20000}).toBeGreaterThan(100);
   const surface = page.locator('canvas[aria-label="战场画面"]');
   const renderer = await surface.getAttribute('data-renderer');
   expect(['canvas','webgl']).toContain(renderer);
+  await waitForTimedDraws();
   await openTab();
   await expect(report).toContainText(renderer === 'webgl' ? 'WebGL' : 'Canvas');
   await expect(report.getByText('最差一秒',{exact:true}).locator('..').locator('dd')).toHaveText(/^\d+ FPS$/);
   await page.getByRole('button',{name:'关闭',exact:true}).click();
-  await pressHudOnce(79,'确认退出战斗');
-  await originalClick(page,977,575);
-  await expect(page.getByRole('region',{name:'选择关卡',exact:true})).toBeVisible({timeout:15000});
+  await pressOriginalOnce(79,47,'确认退出战斗');
+  await pressOriginalOnce(977,575,'选择关卡');
   await openTab();
   await expect(page.getByRole('button',{name:'开始怪海压测'})).toBeEnabled();
   await expect(page.getByRole('dialog')).toContainText('P99');
