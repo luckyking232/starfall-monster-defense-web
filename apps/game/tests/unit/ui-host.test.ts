@@ -133,6 +133,38 @@ async function makeHost(collector: Collector, overrides: Partial<Parameters<type
   return host;
 }
 
+test.each([false, true])('reports installed and exercised linear catapult separately (%s)', async linearCatapult => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let lua!: LuaEngineLike, installed = false;
+  io.createLuaEngine = async (vendor, wasm) => {
+    lua = await create(vendor, wasm);
+    return {
+      global: lua.global,
+      doString(source) {
+        if (source.includes('local nextUnit = __WebFindFeinisiCatapultTarget(unit, tempBuff)')) installed = true;
+        return lua.doString(source);
+      },
+    };
+  };
+  const host = await makeHost(collector, { gameplay: true, linearCatapult, io });
+  try {
+    const uses = () => collector.events().filter(event => event.name === 'linear-catapult-used');
+    expect(collector.byType('ready')[0]?.linearCatapult).toBe(linearCatapult);
+    expect(installed).toBe(linearCatapult);
+    expect(uses()).toEqual([]);
+    await lua.doString(`
+      ClearMiniGameBattleScene()
+      MiniGameBattleScene.aliveMonsterList={{uid=1,position={x=1,y=0,z=0}}}
+      local center={position={x=0,y=0,z=0}}
+      local buff={cachedTargetArray={},IsAlreadyInTarget=function() return false end}
+      assert(__WebFindFeinisiCatapultTarget(center,buff).uid==1)
+      assert(__WebFindFeinisiCatapultTarget(center,buff).uid==1)
+    `);
+    expect(uses()).toHaveLength(linearCatapult ? 1 : 0);
+  } finally { await host.dispose(); }
+}, 30000);
+
 test('mounted list resizes keep the common prefix and release discarded nodes and their Lua work', async () => {
   const collector = new Collector();
   const io = nodeIo();

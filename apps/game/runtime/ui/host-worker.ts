@@ -113,6 +113,7 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
         publishMode: message.publishMode === 'pose' ? 'pose' : 'full',
         semanticDamage: message.semanticDamage === true,
         damageCommands: message.damageCommands === true,
+        linearCatapult: message.linearCatapult === true,
         compactWorldPackets: message.compactWorldPackets === true,
         worldPacketPool: message.worldPacketPool === true,
       });

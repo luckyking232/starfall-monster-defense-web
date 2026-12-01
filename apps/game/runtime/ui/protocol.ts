@@ -66,6 +66,7 @@ export type UiBattleControl = 'click' | 'shown' | 'transition' | 'presentation-r
 export type UiEvent =
   | { name: 'start-battle'; stageId: number; stress?: true; battleEpoch?: number }
   | { name: 'stress-loadout'; report: UiStressLoadoutReport }
+  | { name: 'linear-catapult-used' }
   | { name: 'battle-close'; battleEpoch?: number }
   | ({ name: 'world'; state: import('../../src/engine/protocol').RuleState; battleEpoch?: number; stateAt?: number; eventSequence?: number } & UiWorldPublication)
   | { name: 'visual-history'; battleEpoch: number; events: import('./battle-visual-history').BattleVisualEvent[] }
@@ -100,6 +101,7 @@ interface Envelope {
 export interface UiReadyMessage extends Envelope {
   type: 'ready';
   clockWake?: 'message' | 'timer';
+  linearCatapult?: boolean;
   requestId: number;
   entryPoint: string;
   windows: string[];
@@ -203,6 +205,7 @@ export interface UiInitRequest {
   publishMode?: BattlePublishMode;
   semanticDamage?: boolean;
   damageCommands?: boolean;
+  linearCatapult?: boolean;
   compactWorldPackets?: boolean;
   worldPacketPool?: boolean;
 }

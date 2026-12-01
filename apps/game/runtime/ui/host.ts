@@ -7,7 +7,7 @@ import { BattlePacketPool } from './battle-packet-pool';
 import { readBattleVisualEvents } from './battle-visual-history';
 import { BATTLE_BASE, BATTLE_COMBAT, BATTLE_PLATFORM } from './battle';
 import { STRESS_ARENA_LUA } from './stress-arena';
-import { BATTLE_PROJECTILE_OPTIMIZATION } from './battle-projectile-optimization';
+import { adaptFeinisiCatapult, BATTLE_PROJECTILE_OPTIMIZATION, REPORT_LINEAR_CATAPULT_USE } from './battle-projectile-optimization';
 import { BATTLE_UNIT_OPTIMIZATION } from './battle-unit-optimization';
 import { BATTLE_UNIT_HP_LISTENERS } from './battle-unit-hp-listeners';
 import { STRESS_LOADOUT_LUA } from './stress-loadout';
@@ -61,6 +61,7 @@ export interface OriginalUiHostOptions {
   damageCommands?: boolean;
   compactWorldPackets?: boolean;
   worldPacketPool?: boolean;
+  linearCatapult?: boolean;
   monotonicNow?: () => number;
   io?: UiHostIo;
 }
@@ -857,6 +858,9 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       case 'native.models': return modelMetadata;
       case 'native.effectLifetimes': return effectLifetimes;
       case 'native.trailModels': return trailModels;
+      case 'battle.catapult.used':
+        postEvent({ name: 'linear-catapult-used' });
+        return 0;
       case 'battle.stressLoadout':
         if (activeStress) postEvent({ name: 'stress-loadout', report: JSON.parse(String(a)) as UiStressLoadoutReport });
         return 0;
@@ -1456,6 +1460,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         const path = paths[i]!;
         if (path.endsWith('/MathUtil.lua')) await engine.doString('MathUtil=(function()\n' + script + '\nend)()');
         else if (path.endsWith('/source-derived-helpers.lua')) await engine.doString('local previous = ProtoEnum\n' + script + '\nfor k,v in pairs(previous) do ProtoEnum[k]=v end');
+        else if (options.linearCatapult && path.endsWith('/MiniGameBattleBullet.lua')) await engine.doString(adaptFeinisiCatapult(script));
         else await engine.doString(script);
       }
       await engine.doString(UI_TIMERS_LUA);
@@ -1465,6 +1470,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       if (options.compactWorldPackets) engine.global.set('__WebCompactWorld', true);
       await engine.doString(options.compactWorldPackets ? BATTLE_PACKET_LUA + BATTLE_PLATFORM : BATTLE_PLATFORM);
       await engine.doString(BATTLE_PROJECTILE_OPTIMIZATION);
+      if (options.linearCatapult) await engine.doString(REPORT_LINEAR_CATAPULT_USE);
       await engine.doString(BATTLE_UNIT_OPTIMIZATION);
       await engine.doString(BATTLE_UNIT_HP_LISTENERS);
       await engine.doString(STRESS_LOADOUT_LUA);
@@ -1529,6 +1535,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         protocol: UI_PROTOCOL,
         session,
         type: 'ready',
+        linearCatapult: options.gameplay === true && options.linearCatapult === true,
         requestId,
         entryPoint,
         windows: Object.keys(WINDOW_DEFS),

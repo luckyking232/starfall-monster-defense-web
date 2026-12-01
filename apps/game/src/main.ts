@@ -298,6 +298,8 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       settings.souvenir(event.kind);
     } else if (event.name === 'stress-loadout') {
       loadout = event.report;
+    } else if (event.name === 'linear-catapult-used') {
+      root.dataset['linearCatapultUsed'] = 'true';
     } else if (event.name === 'endless-record') {
       endlessRecords.setResult(event);
       syncEndlessRecords();
@@ -493,8 +495,9 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     scheduleWorldFrame();
     scheduled = requestAnimationFrame(tick);
   });
-  await view.init({gameplay:true,workerBattleClock,...(interpolate && {ruleTelemetry:true}),
+  const ready = await view.init({gameplay:true,workerBattleClock,...(interpolate && {ruleTelemetry:true}),
     activityStartStamp:ACTIVITY_START_STAMP,serverNowStamp:Math.floor(Date.now()/1000)}).catch(fail);
+  if (ready?.linearCatapult !== undefined) root.dataset['linearCatapult'] = ready.linearCatapult ? '1' : '0';
   if (workerBattleClock && !stopped) syncWorkerEnvironment();
   await waitingForWorld;
   if (!stopped) finishStartup();

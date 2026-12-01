@@ -102,6 +102,21 @@ describe('OriginalUiClient', () => {
     expect(client.sessionId).toBe(SESSION);
   });
 
+  test.each(['', '?linearCatapult=0', '?linearCatapult=1'])('opts into linear catapult only with =1 (%s)', async search => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true, value: Object.assign(new EventTarget(), { location: { search } }),
+    });
+    try {
+      const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', new ProgressStore(null));
+      await client.init({ gameplay: true, activityStartStamp: 1_700_000_000, serverNowStamp: 1_764_000_000 });
+      expect(FakeWorker.instances[0]?.posted[0]?.['linearCatapult']).toBe(search.endsWith('=1'));
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
   test('each initialization reads the supplied session progress store', async () => {
     const progress = new ProgressStore(null);
     const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', progress);

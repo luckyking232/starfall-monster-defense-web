@@ -183,6 +183,12 @@ test('a renderer fallback is a configuration mismatch even when the final canvas
     ['worldTransport']);
 });
 
+test('the benchmark requires the requested linear catapult route to run', () => {
+  assert.equal(meter.auditBenchmarkVariants({ linearCatapult: '1' }, [{ linearCatapult: 'unused' }]).status, 'mismatched');
+  assert.equal(meter.auditBenchmarkVariants({ linearCatapult: '1' }, [{ linearCatapult: '1' }]).status, 'matched');
+  assert.equal(meter.auditBenchmarkVariants({ linearCatapult: '0' }, [{ linearCatapult: '0' }]).status, 'matched');
+});
+
 test('publication cadence uses Worker frame deltas and preserves zero-advance messages', () => {
   const publications = [-2, 0, 8, 16, 24, 32].map((at, index) => ({ at, frame: [10, 12, 12, 14, 18, 20][index], publishSteps: 2 }));
   const result = meter.summarizePublicationCadence(publications, { start: 0, end: 32 });

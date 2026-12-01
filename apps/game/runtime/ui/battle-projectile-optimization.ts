@@ -1,3 +1,21 @@
+const originalCatapultSelection = String.raw`              local nearUnitList = MiniGameBattleChoose.GetNearestMonsterForCenterUnit(unit, 20)
+              local nextUnit
+              for i = 1, #nearUnitList do
+                if tempBuff:IsAlreadyInTarget(nearUnitList[i].uid) == false then
+                  nextUnit = nearUnitList[i]
+                  break
+                end
+              end`;
+
+export function adaptFeinisiCatapult(source: string): string {
+  const normalized = source.replaceAll('\r\n', '\n');
+  if (normalized.split(originalCatapultSelection).length !== 2) {
+    throw new Error('Original Feinisi catapult target selection has changed');
+  }
+  return normalized.replace(originalCatapultSelection,
+    '              local nextUnit = __WebFindFeinisiCatapultTarget(unit, tempBuff)');
+}
+
 // Install after the verified original combat modules and the browser platform.
 export const BATTLE_PROJECTILE_OPTIMIZATION = String.raw`
 local PROJECTILE_GRID_CELL = 64
@@ -182,5 +200,49 @@ function choose.GetNearestMonsterForCenterUnit(center, limit, excluded)
     end
   end
   return result
+end
+
+local CATAPULT_LIMIT = 20
+local function originalCatapultTarget(center, buff)
+  for _, monster in ipairs(choose.GetNearestMonsterForCenterUnit(center, CATAPULT_LIMIT)) do
+    if buff:IsAlreadyInTarget(monster.uid) == false then return monster end
+  end
+end
+
+function __WebFindFeinisiCatapultTarget(center, buff)
+  -- Native sorting keeps only twenty entries before checking visited UIDs. With
+  -- fewer than twenty visited UIDs, a uniquely best unvisited unit is inside that limit.
+  if #buff.cachedTargetArray >= CATAPULT_LIMIT then return originalCatapultTarget(center, buff) end
+  local monsters = MiniGameBattleScene.aliveMonsterList
+  local position = center.position
+  local best, bestDistance, bestX, tied
+  for i = 1, #monsters do
+    local monster = monsters[i]
+    if buff:IsAlreadyInTarget(monster.uid) == false then
+      local target = monster.position
+      local x = target.x
+      local distance = MathUtil.GetVector3Module(MathUtil.GetVector3Subtract(target, position))
+      if not best or distance < bestDistance or (distance == bestDistance and x < bestX) then
+        best, bestDistance, bestX, tied = monster, distance, x, false
+      elseif distance == bestDistance and x == bestX then
+        tied = true
+      end
+    end
+  end
+  -- Equal keys are ordered by native table.sort on the original full sequence.
+  if tied then return originalCatapultTarget(center, buff) end
+  if best then return SimpleCopy(best), true end
+end
+`;
+
+export const REPORT_LINEAR_CATAPULT_USE = String.raw`
+local find=__WebFindFeinisiCatapultTarget
+function __WebFindFeinisiCatapultTarget(...)
+  local target, usedLinear=find(...)
+  if usedLinear then
+    __WebFindFeinisiCatapultTarget=find
+    __HostCall('battle.catapult.used')
+  end
+  return target
 end
 `;

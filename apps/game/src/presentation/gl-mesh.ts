@@ -82,17 +82,20 @@ interface ShaderAttribute {
   components: number;
 }
 
+type UniformCommand = (material: GlMeshMaterial, instance: GlMeshInstance) => void;
+
 interface DrawProgram {
   program: WebGLProgram;
   attributes: ShaderAttribute[];
-  uniforms: ShaderUniform[];
+  uniforms: UniformCommand[];
   textures: { uniform: ShaderUniform; texture: WebGLTexture }[];
+  samplersInitialized?: true;
 }
 
 interface BatchProgram extends DrawProgram {
   instanceAttributes: number[];
   instanceFields: MeshInstanceAttribute[];
-  custom1: WebGLUniformLocation | undefined;
+  custom1: { location: WebGLUniformLocation; value?: boolean } | undefined;
   needsInverse: boolean;
 }
 
@@ -317,61 +320,99 @@ function uploadTexture(
   }
 }
 
-function instanceMatrix(name: string, instance: GlMeshInstance): Numbers | undefined {
+function matrixSource(name: string): 'objectToWorld' | 'worldToObject' | 'viewProjection' | undefined {
   switch (name.replace(/^hlslcc_mtx4x4/, '')) {
-    case 'unity_ObjectToWorld': return instance.objectToWorld;
-    case 'unity_WorldToObject': return instance.worldToObject;
-    case 'unity_MatrixVP': return instance.viewProjection;
+    case 'unity_ObjectToWorld': return 'objectToWorld';
+    case 'unity_WorldToObject': return 'worldToObject';
+    case 'unity_MatrixVP': return 'viewProjection';
     default: return undefined;
   }
 }
 
-function writeUniform(gl: WebGLRenderingContext, info: ShaderUniform, material: GlMeshMaterial, instance: GlMeshInstance) {
+function prepareUniform(gl: WebGLRenderingContext, info: ShaderUniform): UniformCommand {
   const { name, size, type, location } = info;
-  const matrix = instanceMatrix(name, instance);
-  if (matrix) {
-    const data = floats(matrix, 16, name);
-    if (type === gl.FLOAT_VEC4 && size <= 4) {
-      gl.uniform4fv(location, data.subarray(0, size * 4));
-    } else if (type === gl.FLOAT_MAT4 && size === 1) {
-      gl.uniformMatrix4fv(location, false, data);
-    } else {
-      throw new Error(`Unsupported Unity matrix uniform type for ${name}.`);
-    }
-    return;
+  const matrix = matrixSource(name);
+  const source = matrix ?? (name === '_Time' ? 'time' : name === '_WorldSpaceCameraPos' ? 'cameraPosition' : undefined);
+  function value(material: GlMeshMaterial, instance: GlMeshInstance): UniformValue {
+    const input = source ? instance[source] : instance.uniforms?.[name] ?? material.uniforms?.[name];
+    if (input === undefined) throw new Error(`Missing active shader uniform ${name}.`);
+    return input;
   }
-  const value = name === '_Time' ? instance.time
-    : name === '_WorldSpaceCameraPos' ? instance.cameraPosition
-    : instance.uniforms?.[name] ?? material.uniforms?.[name];
-  if (value === undefined) throw new Error(`Missing active shader uniform ${name}.`);
-  const values = typeof value === 'number' ? [value] : value;
+  if (matrix && type === gl.FLOAT_MAT4 && size === 1) {
+    return floatUniform(name, value, 16, 16, gl.uniformMatrix4fv.bind(gl, location, false));
+  }
   const components = attributeComponents(gl, type);
+  if (matrix && (components !== 4 || size > 4)) {
+    return () => { throw new Error(`Unsupported Unity matrix uniform type for ${name}.`); };
+  }
   if (components) {
-    const packed = floats(values, size * components, name);
-    switch (components) {
-      case 1: gl.uniform1fv(location, packed); break;
-      case 2: gl.uniform2fv(location, packed); break;
-      case 3: gl.uniform3fv(location, packed); break;
-      case 4: gl.uniform4fv(location, packed); break;
-    }
-    return;
+    const upload = components === 1 ? gl.uniform1fv : components === 2 ? gl.uniform2fv :
+      components === 3 ? gl.uniform3fv : gl.uniform4fv;
+    const length = size * components;
+    return floatUniform(name, value, matrix ? 16 : length, length, upload.bind(gl, location));
   }
   const intComponents = type === gl.INT || type === gl.BOOL ? 1
     : type === gl.INT_VEC2 || type === gl.BOOL_VEC2 ? 2
     : type === gl.INT_VEC3 || type === gl.BOOL_VEC3 ? 3
     : type === gl.INT_VEC4 || type === gl.BOOL_VEC4 ? 4 : 0;
-  if (!intComponents) throw new Error(`Unsupported uniform type ${type} for ${name}.`);
-  const integers = Array.from(values);
-  if (integers.length !== size * intComponents
-    || !integers.every((n) => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647)) {
-    throw new RangeError(`Uniform ${name} requires ${size * intComponents} signed 32-bit integers.`);
-  }
-  switch (intComponents) {
-    case 1: gl.uniform1iv(location, integers); break;
-    case 2: gl.uniform2iv(location, integers); break;
-    case 3: gl.uniform3iv(location, integers); break;
-    case 4: gl.uniform4iv(location, integers); break;
-  }
+  if (!intComponents) return (material, instance) => {
+    value(material, instance);
+    throw new Error(`Unsupported uniform type ${type} for ${name}.`);
+  };
+  const upload = intComponents === 1 ? gl.uniform1iv : intComponents === 2 ? gl.uniform2iv :
+    intComponents === 3 ? gl.uniform3iv : gl.uniform4iv;
+  return intUniform(name, value, size * intComponents, upload.bind(gl, location));
+}
+
+type UniformSource = (material: GlMeshMaterial, instance: GlMeshInstance) => UniformValue;
+
+function floatUniform(name: string, source: UniformSource, length: number, uploaded: number,
+  upload: (data: Float32Array<ArrayBuffer>) => void): UniformCommand {
+  const data = new Float32Array(uploaded);
+  let valid = false;
+  return (material, instance) => {
+    const input = source(material, instance);
+    const scalar = typeof input === 'number';
+    if ((scalar ? 1 : input.length) !== length) throw new RangeError(`${name} requires ${length} values.`);
+    for (let i = 0; i < uploaded; i++) {
+      const next = Math.fround(scalar ? input : input[i]!);
+      if (Object.is(data[i], next)) continue; // The scratch array contains only validated floats.
+      if (!Number.isFinite(next)) throw new RangeError(`${name} contains a non-finite float.`);
+      // A later value or the upload can fail. The next valid draw must then upload the whole array.
+      valid = false;
+      data[i] = next;
+    }
+    for (let i = uploaded; i < length; i++) {
+      if (!Number.isFinite(Math.fround(scalar ? input : input[i]!))) throw new RangeError(`${name} contains a non-finite float.`);
+    }
+    if (!valid) {
+      upload(data);
+      valid = true;
+    }
+  };
+}
+
+function intUniform(name: string, source: UniformSource, length: number,
+  upload: (data: Int32Array<ArrayBuffer>) => void): UniformCommand {
+  const data = new Int32Array(length);
+  const invalid = () => new RangeError(`Uniform ${name} requires ${length} signed 32-bit integers.`);
+  let valid = false;
+  return (material, instance) => {
+    const input = source(material, instance);
+    const scalar = typeof input === 'number';
+    if ((scalar ? 1 : input.length) !== length) throw invalid();
+    for (let i = 0; i < length; i++) {
+      const next = scalar ? input : input[i]!;
+      if (data[i] === next) continue;
+      if (!Number.isInteger(next) || next < -2147483648 || next > 2147483647) throw invalid();
+      valid = false;
+      data[i] = next;
+    }
+    if (!valid) {
+      upload(data);
+      valid = true;
+    }
+  };
 }
 
 type MeshInstancing = Pick<ANGLE_instanced_arrays,'vertexAttribDivisorANGLE'|'drawArraysInstancedANGLE'|'drawElementsInstancedANGLE'>;
@@ -527,7 +568,8 @@ export class GlMeshRenderer {
       }
       const handle = { attributes: attributes.map(({ name }) => name) };
       const draw: MaterialProgram = {
-        program, attributes, uniforms: uniforms.filter((info) => !samplers.includes(info)), textures, material,
+        program, attributes, uniforms: uniforms.filter(info => !samplers.includes(info)).map(info => prepareUniform(gl, info)),
+        textures, material,
       };
       const batch = this.instancing && this.createBatchProgram(draw);
       if (batch) {
@@ -571,8 +613,9 @@ export class GlMeshRenderer {
         textures.push({ uniform, texture });
         return false;
       });
-      return { program, attributes: meshAttributes, uniforms, textures, instanceFields, instanceAttributes,
-        custom1: reflected.uniforms.find(info => info.name === 'sfUseCustom1')?.location,
+      const custom1 = reflected.uniforms.find(info => info.name === 'sfUseCustom1');
+      return { program, attributes: meshAttributes, uniforms: uniforms.map(info => prepareUniform(gl, info)), textures,
+        instanceFields, instanceAttributes, custom1: custom1 && { location: custom1.location },
         needsInverse: instanceFields.some(name => name.startsWith('sfInverse')) };
     } catch (error) {
       if (program) gl.deleteProgram(program);
@@ -685,12 +728,15 @@ export class GlMeshRenderer {
   private useMaterial(program: DrawProgram, material: GlMeshMaterial, instance: GlMeshInstance): void {
     const gl = this.gl;
     gl.useProgram(program.program);
-    for (const info of program.uniforms) writeUniform(gl, info, material, instance);
-    for (const [unit, { uniform, texture }] of program.textures.entries()) {
+    // Values and sampler locations belong to this linked program. Texture bindings belong to the shared context.
+    for (const apply of program.uniforms) apply(material, instance);
+    for (let unit = 0; unit < program.textures.length; unit++) {
+      const { uniform, texture } = program.textures[unit]!;
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.uniform1i(uniform.location, unit);
+      if (!program.samplersInitialized) gl.uniform1i(uniform.location, unit);
     }
+    program.samplersInitialized = true;
     const { blend, cull } = material;
     if (cull) {
       gl.enable(gl.CULL_FACE);
@@ -753,7 +799,11 @@ export class GlMeshRenderer {
     const count = end - start;
     for (let i = 0; i < count; i++) writeMeshInstance(values, i * width, program.instanceFields, commands[start + i]!.command);
     this.useMaterial(program, material, first);
-    if (program.custom1) gl.uniform1f(program.custom1, first.custom1 ? 1 : 0);
+    const custom1 = Boolean(first.custom1);
+    if (program.custom1 && program.custom1.value !== custom1) {
+      gl.uniform1f(program.custom1.location, custom1 ? 1 : 0);
+      program.custom1.value = custom1;
+    }
     const enabled: number[] = [];
     let instanced = 0;
     try {

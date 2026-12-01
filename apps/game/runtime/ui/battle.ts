@@ -260,6 +260,35 @@ local function modelState(obj,rulePositions,pixelsPerUnit)
     math.max(0,fixedFrame()-obj.bornFrame)/BATTLE_CONFIG_ENUM.FIXED_FPS,obj.instance}
 end
 if compactWorld then
+  -- Trail rows have the fixed WireModel layout. Preserve Lua's original JSON number
+  -- spelling while avoiding a recursive type/key scan for every model and coordinate.
+  local quotedNames={}
+  local function quoted(name)
+    if not name then return 'false' end
+    local value=quotedNames[name]
+    if value==nil then value=__JsonEncode(name); quotedNames[name]=value end
+    return value
+  end
+  local function trailJson(models)
+    local parts={}
+    for i,m in ipairs(models) do
+      local right=m[11]
+      parts[i]='['..table.concat({quoted(m[1]),m[2],m[3],m[4],m[5],m[6],m[7],
+        quoted(m[8]),m[9],m[10],right and ('['..table.concat(right,',')..']') or 'false',m[12],m[13]},',')..']'
+    end
+    return '['..table.concat(parts,',')..']'
+  end
+  local function visualJson(rows)
+    local parts={}
+    for i,row in ipairs(rows) do
+      if row[1]=='trail-frame' then
+        parts[i]='["trail-frame",'..row[2]..','..row[3]..','..trailJson(row[4])..']'
+      else
+        parts[i]=__JsonEncode(row)
+      end
+    end
+    return '['..table.concat(parts,',')..']'
+  end
   local function append(kind,subject,data)
     visualSequence=visualSequence+1
     visualRows[#visualRows+1]={kind,fixedFrame(),visualSequence,subject,data}
@@ -299,7 +328,7 @@ if compactWorld then
   end
   flushVisuals=function()
     if #visualRows>0 then
-      __HostCall('battle.visualHistory',__JsonEncode(visualRows))
+      __HostCall('battle.visualHistory',visualJson(visualRows))
       visualRows={}
     end
   end

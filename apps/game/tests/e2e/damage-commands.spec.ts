@@ -7,15 +7,18 @@ for (const renderer of ['canvas','webgl'] as const) {
     await openFixture(page);
     const result = await page.evaluate(async (renderer) => {
       const { FguiRuntime } = await import(/* @vite-ignore */ new URL('assets/fgui-probe.js', document.baseURI).href);
-      const pkg = await (await fetch('assets/fgui/ActivityDungeon1017Battle.json')).json();
-      const healId = pkg.componentIndex.GreenHpNumberTips;
-      delete pkg.components[healId].transitions;
+      const authored = await (await fetch('assets/fgui/ActivityDungeon1017Battle.json')).json();
+      const healId = authored.componentIndex.GreenHpNumberTips;
+      delete authored.components[healId].transitions;
       const names = ['NormalHitNumberTips','CritHitNumberTips','GreenHpNumberTips'];
       const summaries = [];
-      for (const compact of [false,true]) {
+      for (const mode of ['original','compact','flatten']) {
+        const compact = mode !== 'original';
+        const flattened = mode === 'flatten';
+        const pkg = structuredClone(authored);
         const container = document.createElement('div');
         document.getElementById('app')!.append(container);
-        const runtime = new FguiRuntime(container, () => {}, true, undefined, true, { renderer, damageBatch: true });
+        const runtime = new FguiRuntime(container, () => {}, true, undefined, true, { renderer, damageBatch: true, damageFlatten:flattened });
         runtime.stepTransitions = () => {};
         let nextId = 0;
         const wrap = (source: any, componentId = '', overrides: object = {}) => ({
@@ -59,8 +62,8 @@ for (const renderer of ['canvas','webgl'] as const) {
           }
         };
         const frames: Uint8ClampedArray[] = [];
-        const sample = async () => {
-          const image=await new Promise<HTMLImageElement>(resolve=>runtime.game.renderer.snapshotArea(220,150,310,220,resolve));
+        const sample = async (x=220, y=150, width=310, height=220) => {
+          const image=await new Promise<HTMLImageElement>(resolve=>runtime.game.renderer.snapshotArea(x,y,width,height,resolve));
           const canvas=document.createElement('canvas');
           canvas.width=image.width;
           canvas.height=image.height;
@@ -70,6 +73,12 @@ for (const renderer of ['canvas','webgl'] as const) {
         };
         runtime.setTransitionTimeScale(2);
         await add([0,10,13295,330,250, 1,10,7954,341,255, 2,10,83,328,272, 0,20,19283,351,233]);
+        const originals = [...hud.node.children.values()] as any[];
+        if (flattened) for (const root of originals) {
+          const [body] = root.children.values();
+          if (![...body.children.values()].every((label: any, index: number) =>
+            body.container.list[index] === label.content && label.container.list.length === 0)) throw new Error('Popup labels were not flattened in order');
+        }
         await sample();
         runtime.updateTransitions(66.5);
         await sample();
@@ -81,28 +90,40 @@ for (const renderer of ['canvas','webgl'] as const) {
         await sample();
         runtime.updateTransitions(115);
         const surviving = [...hud.node.children.values()].map((node: any) => node.source.name);
+        const movedLabel = (data:any) => data.components[data.componentIndex.CritHitNumber].children.find((label:any) => label.name === 'NumberTxt');
+        movedLabel(pkg).x += 0.75;
+        movedLabel(runtime.registry.package('ActivityDungeon1017Battle')).x += 0.75;
         await add([1,10,658,346,260]);
         await sample();
+        const replacement = [...hud.node.children.values()].find((node: any) => node.source.name === 'CritHitNumberTips');
+        if (compact && replacement !== originals[1]) throw new Error('The same critical popup wrapper should be reused');
+        await add([1,12,1234567890,-7,12, 0,13,97654321,21,22]);
+        runtime.updateTransitions(51.2);
+        await sample(0,0,120,95);
         runtime.close('MiniGameBattleUIWindow');
         stacks.clear();
         hud = await open();
         runtime.updateTransitions(900);
         await add([0,10,94,330,250]);
         await sample();
-        summaries.push({ frames, surviving, children:hud.node.children.size, active:runtime.game.canvas.dataset.damageCommands });
+        summaries.push({ frames, surviving, children:hud.node.children.size, active:runtime.game.canvas.dataset.damageCommands,
+          flattened:runtime.game.canvas.dataset.damageFlatten });
         runtime.dispose();
         container.remove();
       }
-      const [baseline,compact] = summaries;
-      const differences = baseline!.frames.map((frame,index)=>frame.reduce((n,byte,i)=>n+Number(byte!==compact!.frames[index]![i]),0));
+      const [baseline,...candidates] = summaries;
+      const differences = candidates.map(candidate=>baseline!.frames.map((frame,index)=>frame.reduce(
+        (n,byte,i)=>n+Number(byte!==candidate.frames[index]![i]),0)));
       return { differences, surviving:summaries.map(s=>s.surviving), children:summaries.map(s=>s.children), active:summaries.map(s=>s.active),
+        flattened:summaries.at(-1)?.flattened,
         visible:baseline!.frames.every(frame=>frame.some(value=>value!==0)) };
     },renderer);
-    expect(result.active).toEqual(['0','1']);
-    expect(result.surviving).toEqual([['GreenHpNumberTips'],['GreenHpNumberTips']]);
-    expect(result.children).toEqual([1,1]);
+    expect(result.active).toEqual(['0','1','1']);
+    expect(result.flattened).toBe('1');
+    expect(result.surviving).toEqual([['GreenHpNumberTips'],['GreenHpNumberTips'],['GreenHpNumberTips']]);
+    expect(result.children).toEqual([1,1,1]);
     expect(result.visible).toBe(true);
-    expect(result.differences).toEqual([0,0,0,0,0,0]);
+    expect(result.differences).toEqual([[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]]);
   });
 }
 

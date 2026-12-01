@@ -4,6 +4,7 @@ const TransformMatrix = Phaser.GameObjects.Components.TransformMatrix;
 type Matrix = Phaser.GameObjects.Components.TransformMatrix;
 const textMatrix = new TransformMatrix();
 const digitMatrix = new TransformMatrix();
+const translatedParent = new TransformMatrix();
 const transformed = { quad: new Float32Array(8) };
 const texturer: { frame?: Phaser.Textures.Frame; uvSource?: Phaser.Textures.Frame } = {};
 const tinter = { tintEffect: 0, tintTopLeft: 0, tintBottomLeft: 0, tintTopRight: 0, tintBottomRight: 0 };
@@ -37,9 +38,10 @@ export class DamageNumberBlitter extends Phaser.GameObjects.Blitter {
 
     const ctx = renderer.currentContext;
     const round = camera.roundPixels;
+    const parent = source.x === 0 && source.y === 0 ? parentMatrix : translatedParent.copyFrom(parentMatrix).translate(source.x, source.y);
     textMatrix.copyWithScrollFactorFrom(camera.matrixCombined, camera.scrollX, camera.scrollY,
       source.scrollFactorX, source.scrollFactorY);
-    textMatrix.multiply(parentMatrix);
+    textMatrix.multiply(parent);
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.globalCompositeOperation = renderer.blendModes[Number(source.blendMode)];
@@ -70,9 +72,10 @@ export class DamageNumberBlitter extends Phaser.GameObjects.Blitter {
     const camera = context.camera;
     if (!camera || !digits.length) return;
     camera.addToRenderList(source);
+    const parent = source.x === 0 && source.y === 0 ? parentMatrix : translatedParent.copyFrom(parentMatrix).translate(source.x, source.y);
     textMatrix.copyWithScrollFactorFrom(camera.getViewMatrix(!context.useCanvas), camera.scrollX, camera.scrollY,
       source.scrollFactorX, source.scrollFactorY);
-    textMatrix.multiply(parentMatrix);
+    textMatrix.multiply(parent);
     const translationOnly = textMatrix.a === 1 && textMatrix.b === 0 && textMatrix.c === 0 && textMatrix.d === 1;
     const round = source.willRoundVertices(camera, translationOnly);
     // WebGL containers multiply the four corner values independently without
@@ -90,7 +93,7 @@ export class DamageNumberBlitter extends Phaser.GameObjects.Blitter {
       digitMatrix.setQuad(0, 0, frame.width, frame.height, quad);
       if (round) for (let i = 0; i < quad.length; i++) quad[i] = Math.round(quad[i]!);
       texturer.frame = texturer.uvSource = frame;
-      Submitter.run(context, source, parentMatrix, undefined, texturer, transformed, tinter, undefined, 0);
+      Submitter.run(context, source, parent, undefined, texturer, transformed, tinter, undefined, 0);
     }
   }
 }

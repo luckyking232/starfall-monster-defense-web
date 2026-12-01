@@ -26,7 +26,7 @@ function options() {
     base: { type: 'string' }, proxy: { type: 'string' }, profile: { type: 'string' }, 'expect-commit': { type: 'string' },
     output: {type:'string',default:path.join(app,'test-results','stress-benchmark')},
     'expect-tree': {type:'string'}, 'pause-samples': {type:'string',default:'0'},
-    resources: {type:'boolean'}, 'desktop-window': {type:'boolean'}, help: { type: 'boolean' },
+    resources: {type:'boolean'}, 'desktop-window': {type:'boolean'}, 'main-cpu-profile': {type:'boolean'}, help: { type: 'boolean' },
     'battle-clock': {type:'string'}, 'world-batch': {type:'string'}, 'render-owner': {type:'string'}, 'world-packet': {type:'string'},
     'world-api': {type:'string'},
     'publish-steps': {type:'string'},
@@ -35,6 +35,8 @@ function options() {
     'publish-mode': {type:'string'},
     'world-packet-pool': {type:'string'},
     'damage-batch': {type:'string'}, 'damage-semantic': {type:'string'}, 'damage-commands': {type:'string'},
+    'damage-flatten': {type:'string'},
+    'linear-catapult': {type:'string'},
   } });
   if (values.help) {
     console.log([
@@ -51,8 +53,11 @@ function options() {
       '                     [--world-api webgl|webgl2]',
       '                     [--world-packet-pool 0|1] (with --world-packet compact)',
       '                     [--damage-batch 0|1] [--damage-semantic 0|1] [--damage-commands 0|1]',
+      '                     [--damage-flatten 0|1] (with --damage-commands 1)',
+      '                     [--linear-catapult 0|1] (original or linear Feinisi target selection)',
       '                     [--pause-samples N] (a separate input-latency run after warmup)',
       '                     [--resources] (separate heap, Wasm and resource lifecycle diagnostics)',
+      '                     [--main-cpu-profile] (separate headed main-thread CPU sample after dense-tier warmup)',
       'Uses this game project and its locked Playwright dependency; local builds stay on loopback.',
       'An optional persistent profile must be a dedicated directory inside the evidence output directory.',
     ].join('\n'));
@@ -88,6 +93,8 @@ function options() {
   assert(Number.isSafeInteger(pauseSamples) && pauseSamples>=0, 'Expected a non-negative pause sample count');
   assert(!values['desktop-window'] || (!pauseSamples && !values.resources),
     'Use separate runs for --desktop-window, --pause-samples and --resources');
+  assert(!values['main-cpu-profile'] || (!values['desktop-window'] && !pauseSamples && !values.resources),
+    'Collect main-thread CPU profiles in a separate diagnostic run');
   const variant = (key, choices) => {
     const choice = values[key];
     assert(choice === undefined || choices.includes(choice), `--${key} must be ${choices.join(' or ')}`);
@@ -107,14 +114,18 @@ function options() {
     damageBatch: variant('damage-batch', ['0', '1']),
     damageSemantic: variant('damage-semantic', ['0', '1']),
     damageCommands: variant('damage-commands', ['0', '1']),
+    damageFlatten: variant('damage-flatten', ['0', '1']),
+    linearCatapult: variant('linear-catapult', ['0', '1']),
   };
   assert(!(variants.damageSemantic === '1' && variants.damageCommands === '1'),
     'Choose one popup producer with --damage-semantic 1 or --damage-commands 1');
+  assert(variants.damageFlatten !== '1' || variants.damageCommands === '1',
+    '--damage-flatten 1 requires --damage-commands 1');
   assert(variants.interpolate !== '1' || (values.backend === 'webgl' && variants.battleClock === 'worker' &&
     variants.publishSteps === '2' && variants.renderOwner === undefined),
   '--interpolate 1 requires shared DOM WebGL, --battle-clock worker, and --publish-steps 2');
   return { backend: values.backend, durationMs, label, base, proxy, profile, pauseSamples, resources: values.resources,
-    desktopWindow: values['desktop-window'], variants,
+    desktopWindow: values['desktop-window'], mainCpuProfile: values['main-cpu-profile'], variants,
     outputDir:path.resolve(values.output),
     dist:path.resolve(values.dist), expectedCommit:values['expect-commit'], expectedTree:values['expect-tree'] };
 }
@@ -213,7 +224,10 @@ function installObserver({ recordPublications } = {}) {
       this.addEventListener('error', event => observation.workerErrors.push(event.message));
       this.addEventListener('messageerror', () => observation.workerErrors.push('messageerror'));
       this.addEventListener('message', ({ data }) => {
-        if (data?.protocol === protocol && data.type === 'ready') observation.clockWake = data.clockWake;
+        if (data?.protocol === protocol && data.type === 'ready') {
+          observation.clockWake = data.clockWake;
+          observation.linearCatapultEnabled = data.linearCatapult;
+        }
         if (data?.type === 'settled' || data?.type === 'error') {
           const pending = this.pendingTicks.get(data.requestId);
           if (pending) {
@@ -231,6 +245,7 @@ function installObserver({ recordPublications } = {}) {
         if (data?.type === 'world-packet' && Number.isSafeInteger(data.leaseId)) observation.pooledWorldPackets++;
         if (data?.type !== 'event') return;
         const event = data.event;
+        if (event.name === 'linear-catapult-used') observation.linearCatapultUsed = true;
         if (event.name === 'start-battle') {
           battleWorker = this;
           observation.battleClock = 'main';
@@ -328,6 +343,9 @@ function observePage() {
       interpolate: canvas ? canvas.dataset.interpolate ?? '0' : undefined,
       worldPacketPool: observation.pooledWorldPackets ? (observation.returnedWorldPackets ? '1' : 'no-returns') : '0',
       damageBatch: fgui?.dataset.damageBatch, damageSemantic: fgui?.dataset.damageSemantic, damageCommands: fgui?.dataset.damageCommands,
+      damageFlatten: fgui?.dataset.damageFlatten,
+      linearCatapult: observation.linearCatapultEnabled === true ? (observation.linearCatapultUsed ? '1' : 'unused') :
+        observation.linearCatapultEnabled === false ? '0' : undefined,
     },
     ...observation,
   };
@@ -343,10 +361,14 @@ function progress() {
 function installPauseProbe() {
   let armed=false, current=null, lastFrame=0;
   const results=[];
-  window.armPauseProbe=()=>{armed=true; current=null;};
+  let down;
+  window.armPauseProbe=()=>{armed=true; down=undefined; current=null;};
   window.readPauseProbe=()=>results;
+  document.addEventListener('pointerdown', event => {
+    if (armed && event.isTrusted) down = { dispatched: event.timeStamp, handled: performance.now() };
+  },true);
   document.addEventListener('pointerup',()=>{
-    if (armed) { armed=false; current={tap:performance.now(),frameAtTap:lastFrame}; }
+    if (armed) { armed=false; current={tap:performance.now(),down,frameAtTap:lastFrame}; }
   },true);
   function observeWorld(state) {
     lastFrame=state.fixedFrame;
@@ -359,11 +381,21 @@ function installPauseProbe() {
       super(...args);
       this.addEventListener('message',({data})=>{
         if(data?.type==='event' && data.event.name==='world') observeWorld(data.event.state);
+        const receipt = data?.event;
+        if (current && receipt?.name === 'rule-control' && receipt.control === 'click' &&
+            receipt.inputSequence === current.requestId && receipt.applied) {
+          current.applied = receipt.at - performance.timeOrigin;
+          current.appliedFrame = receipt.step;
+          current.appliedReceived = performance.now();
+        }
         if(current && data?.type==='open' && data.window==='MiniGameBattlePauseWindow') current.open=performance.now();
       });
     }
     postMessage(message,...args) {
-      if(current && message.type==='click' && current.sent===undefined) current.sent=performance.now();
+      if(current && message.type==='click' && current.sent===undefined) {
+        current.sent=performance.now();
+        current.requestId=message.requestId;
+      }
       return super.postMessage(message,...args);
     }
   };
@@ -378,7 +410,7 @@ function installPauseProbe() {
   }).observe(document,{subtree:true,attributes:true,attributeFilter:['aria-label']});
 }
 
-async function measurePauses(page,count) {
+async function measurePauses(page,count,workerClock) {
   async function clickOriginal(x,y) {
     const box=await page.locator('#app section canvas:visible').last().boundingBox();
     assert(box,'Original FGUI canvas unavailable');
@@ -390,6 +422,7 @@ async function measurePauses(page,count) {
     await page.evaluate(()=>window.armPauseProbe());
     await clickOriginal(163,47);
     await page.waitForFunction(i=>window.readPauseProbe()[i]?.pausedFrame!==undefined,index);
+    if (workerClock) await page.waitForFunction(i=>Number.isFinite(window.readPauseProbe()[i]?.applied),index);
     const sample=await page.evaluate(i=>window.readPauseProbe()[i],index);
     assert(sample.sent>=sample.tap && sample.open>=sample.sent && sample.visible>=sample.open);
     frame=sample.pausedFrame+18;
@@ -397,8 +430,16 @@ async function measurePauses(page,count) {
     await page.getByRole('region',{name:'魔物抵御战战场',exact:true}).waitFor();
   }
   const samples=await page.evaluate(()=>window.readPauseProbe());
-  const intervals=samples.map(s=>s.paintOpportunity-s.tap).sort((a,b)=>a-b);
-  return {samples,p95Ms:intervals[Math.ceil(.95*count)-1],maxMs:intervals.at(-1)};
+  function latency(delta) {
+    const values=samples.map(delta).filter(Number.isFinite).sort((a,b)=>a-b);
+    const percentile=q=>values.length ? values[Math.ceil(q*values.length)-1] : null;
+    return {count:values.length,p95Ms:percentile(.95),p99Ms:percentile(.99),maxMs:values.at(-1)??null};
+  }
+  const tapToPaintOpportunity=latency(s=>s.paintOpportunity-s.tap);
+  return {samples,...tapToPaintOpportunity, tapToPaintOpportunity,
+    pointerDownToRule:latency(s=>s.applied-s.down?.dispatched),
+    pointerDownToVisible:latency(s=>s.visible-s.down?.dispatched),
+    pointerDownToPaintOpportunity:latency(s=>s.paintOpportunity-s.down?.dispatched)};
 }
 
 async function readReport(report) {
@@ -461,6 +502,7 @@ async function main(settings) {
   let context;
   let page;
   let resourceProbe;
+  let mainProfiler;
   let desktopCapture;
   const sampleResources = async (phase, inventory, frame = null) => {
     const sample = await resourceProbe.sample(phase, { inventory });
@@ -481,10 +523,11 @@ async function main(settings) {
     server = settings.base ? undefined : await serve(dist);
     const base = settings.base ?? new URL(`http://127.0.0.1:${server.address().port}/`);
     result.base = base.href;
+    const headed = !!desktop || settings.mainCpuProfile;
     const launch = {
-      ...(desktop || process.platform === 'win32' ? {channel:'msedge'} : {}), headless: !desktop,
+      ...(headed || process.platform === 'win32' ? {channel:'msedge'} : {}), headless: !headed,
       args: ['--disable-background-networking', ...(proxy === 'direct' ? ['--no-proxy-server'] : []),
-        ...(desktop ? ['--window-position=0,0', '--window-size=1490,900'] : [])],
+        ...(headed ? ['--window-position=0,0', '--window-size=1490,900'] : [])],
       ...(proxy === 'direct' ? {} : { proxy: { server: proxy } }),
     };
     const contextOptions = { viewport, deviceScaleFactor: 1, serviceWorkers: 'block' };
@@ -595,6 +638,14 @@ async function main(settings) {
     result.initial = first;
     flush();
     if (desktop) desktopCapture = await desktop.runDesktopWindow({ page, durationMs, output, calibration, legacyReadyAt: readyObservedAt });
+    if (settings.mainCpuProfile) {
+      await page.waitForFunction(() => window.builtinSoak().lastFrame >= 480, undefined, {timeout:240000,polling:250});
+      await sleep(Math.max(0, readyObservedAt + 30000 - performance.now()));
+      mainProfiler = await context.newCDPSession(page);
+      await mainProfiler.send('Profiler.enable');
+      await mainProfiler.send('Profiler.setSamplingInterval', {interval:1000});
+      await mainProfiler.send('Profiler.start');
+    }
     const activeStart = desktopCapture?.window?.start ?? performance.now();
     let checkpointMs = Math.min(durationMs, 15000);
     let sampledMidpoint = false;
@@ -621,11 +672,17 @@ async function main(settings) {
       checkpointMs = Math.min(durationMs, checkpointMs + 15000);
     }
 
+    if (mainProfiler) {
+      const {profile} = await mainProfiler.send('Profiler.stop');
+      result.profileFile = output('-main.cpuprofile');
+      fs.writeFileSync(result.profileFile, JSON.stringify(profile), {flag:'wx'});
+      await mainProfiler.detach();
+    }
     const endVariants = (await page.evaluate(observePage)).actualVariants;
     result.variantVerdict = auditBenchmarkVariants({ renderer: backend, ...settings.variants },
       [first.actualVariants, ...result.samples.map(sample => sample.actualVariants), endVariants]);
     if(settings.pauseSamples){
-      result.inputLatency=await measurePauses(page,settings.pauseSamples);
+      result.inputLatency=await measurePauses(page,settings.pauseSamples,settings.variants.battleClock==='worker');
       flush();
     }
     await openTab();

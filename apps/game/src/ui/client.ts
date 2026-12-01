@@ -251,6 +251,7 @@ export class OriginalUiClient {
         new URLSearchParams(window.location.search).get('damageSemantic') === '1'),
       damageCommands: options.damageCommands ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('damageCommands') === '1'),
+      linearCatapult: query?.get('linearCatapult') === '1',
       compactWorldPackets: options.compactWorldPackets ?? (typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('worldPacket') === 'compact'),
       worldPacketPool: options.worldPacketPool ?? (typeof window !== 'undefined' &&

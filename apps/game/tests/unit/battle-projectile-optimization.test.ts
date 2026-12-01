@@ -216,4 +216,71 @@ describe('original projectile collision', () => {
     `);
     expect(exact).toBe(80);
   });
+
+  test('chooses the same first unvisited catapult destination within the original twenty', async () => {
+    expect(await lua.doString(`
+      local center = {position={x=0,y=0,z=0}}
+      local choose = MiniGameBattleChoose
+      local monsters = {}
+      for i=1,40 do
+        local monster=Monster(i,i,0,0,20)
+        monster.hitPosition={x=i,y=2,z=0}
+        monsters[i]=monster
+      end
+      MakeBattle(monsters, function() end)
+      local function visited(...)
+        local buff={cachedTargetArray={...},cachedTargetUid={}}
+        for _,uid in ipairs(buff.cachedTargetArray) do buff.cachedTargetUid[uid]=1 end
+        function buff:IsAlreadyInTarget(uid) return self.cachedTargetUid[uid]==1 end
+        return buff
+      end
+      local nearest, sort, copy = choose.GetNearestMonsterForCenterUnit, table.sort, SimpleCopy
+      local fallbackCalls, sorts, copies = 0, 0, 0
+      function choose.GetNearestMonsterForCenterUnit(...)
+        fallbackCalls=fallbackCalls+1
+        return nearest(...)
+      end
+      function table.sort(...) sorts=sorts+1; return sort(...) end
+      function SimpleCopy(value) copies=copies+1; return copy(value) end
+      local function compare(buff,expectedUid,expectedFallback)
+        ExactChecks=0
+        fallbackCalls,sorts,copies=0,0,0
+        local found=__WebFindFeinisiCatapultTarget(center,buff)
+        assert(fallbackCalls==expectedFallback, 'Only uncertain native ordering uses full sort')
+        local actualCopies,actualSorts=copies,sorts
+        local original
+        for _,candidate in ipairs(OriginalNearest(center,20)) do
+          if not buff:IsAlreadyInTarget(candidate.uid) then original=candidate; break end
+        end
+        assert((found and found.uid)==(original and original.uid), 'Native target, exact order and cutoff')
+        if expectedUid then assert(found.uid==expectedUid, 'Fixture target') end
+        if original then
+          assert(found.position.x==original.position.x and found.hitPosition.x==original.hitPosition.x)
+          assert(found.position~=monsters[found.uid].position and found.hitPosition~=monsters[found.uid].hitPosition)
+        end
+        if expectedFallback==0 then
+          assert(actualSorts==0 and actualCopies==(found and 1 or 0), 'Only deep-copy the selected target')
+        end
+        return found
+      end
+      compare(visited(1,2,4),3,0)
+      local firstN={}
+      for i=1,19 do firstN[i]=i end
+      compare(visited(table.unpack(firstN)),20,0)
+      firstN[20]=20
+      assert(compare(visited(table.unpack(firstN)),nil,1)==nil, 'Rank 21 is excluded')
+      firstN[20]=31
+      compare(visited(table.unpack(firstN)),20,1)
+
+      -- Equal distance and distinct X still have a unique native ordering.
+      monsters[1].position={x=0.6,y=0.8,z=0}
+      monsters[2].position={x=-0.6,y=0.8,z=0}
+      compare(visited(),2,0)
+      -- Equal X joins a distance tie created by the original four-decimal truncation.
+      monsters[1].position={x=-0.6,y=-0.800001,z=0}
+      compare(visited(),nil,1)
+      compare(visited(2),1,0)
+      return true
+    `)).toBe(true);
+  });
 });
