@@ -1,5 +1,6 @@
 import type { PrefabSpriteCommand } from './prefab-player';
 import { glFailure } from './gl-context';
+import { imageSize, type BattleImage } from './gl-mesh';
 
 interface AtlasFrame {
   texture: WebGLTexture;
@@ -59,7 +60,7 @@ export class GlSprites {
   private readonly frames = new Map<string, AtlasFrame>();
   private readonly vertices = new Float32Array(256 * 6 * 5);
 
-  constructor(private readonly gl: WebGLRenderingContext) {
+  constructor(private readonly gl: WebGLRenderingContext, private readonly offscreen = false) {
     const program = this.program = linkSprites(gl);
     const buffer = gl.createBuffer();
     if (!buffer) {
@@ -73,7 +74,7 @@ export class GlSprites {
     gl.bufferData(gl.ARRAY_BUFFER, this.vertices.byteLength, gl.DYNAMIC_DRAW);
   }
 
-  prepare(images: ReadonlyMap<string, HTMLImageElement>): void {
+  prepare(images: ReadonlyMap<string, BattleImage>): void {
     const gl = this.gl;
     for (const [texture, files] of this.textures) {
       if (files.some(file => images.has(file))) continue;
@@ -81,15 +82,16 @@ export class GlSprites {
       this.textures.delete(texture);
       for (const file of files) this.frames.delete(file);
     }
-    const pending = [...images].filter(([file]) => !this.frames.has(file));
+    const pending = [...images].filter(([file]) => !this.frames.has(file))
+      .map(([file, image]) => ({ file, image, ...imageSize(image) }));
     if (!pending.length) return;
     const max = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
     if (!max) throw glFailure(gl, '无法读取战场精灵纹理尺寸上限');
     const size = Math.min(2048, max);
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
+    const canvas = this.offscreen ? new OffscreenCanvas(1, 1) : document.createElement('canvas');
+    const ctx = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
     if (!ctx) throw new Error('无法建立战场精灵图集');
-    pending.sort((a, b) => b[1].naturalHeight - a[1].naturalHeight);
+    pending.sort((a, b) => b.height - a.height);
     let page: { file: string; x: number; y: number; w: number; h: number }[] = [];
     let x = 0, y = 0, rowHeight = 0;
     const upload = () => {
@@ -117,8 +119,7 @@ export class GlSprites {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
     resize(size, size);
     try {
-      for (const [file, image] of pending) {
-        const w = image.naturalWidth, h = image.naturalHeight;
+      for (const { file, image, width: w, height: h } of pending) {
         if (w + 2 > max || h + 2 > max) throw new Error(`战场精灵超出纹理尺寸：${file}`);
         // Keep large battlefield backgrounds on their own pages so a stage
         // change can release a map without evicting common character sprites.

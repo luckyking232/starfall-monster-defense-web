@@ -2,8 +2,15 @@ name: Original battle regression
 on:
   pull_request:
     paths:
-      - 'apps/game/runtime/ui/battle*.ts'
+      - 'apps/game/runtime/ui/**'
+      - 'apps/game/src/main.ts'
+      - 'apps/game/src/ui/**'
+      - 'apps/game/src/fgui/**'
       - 'apps/game/src/platform/foreground-clock.ts'
+      - 'apps/game/src/presentation/**'
+      - 'apps/game/scripts/lib/desktop-*.cjs'
+      - 'apps/game/scripts/lib/stress-window.cjs'
+      - 'apps/game/scripts/benchmark-stress.cjs'
       - '.github/workflows/battle-rules.yml'
   workflow_dispatch:
 permissions:
@@ -24,6 +31,7 @@ jobs:
           cache-dependency-path: apps/game/package-lock.json
       - run: npm ci
       - run: npm run check:inputs
+      - run: npm run test:benchmark
       - run: npx vitest run tests/unit/ui-host.test.ts -t 'extended matrix stage'
         env:
           STARFALL_FULL_MATRIX: '1'
@@ -43,7 +51,7 @@ jobs:
       - run: npm ci
       - run: npm run build:qa
       - run: npx playwright install --with-deps chromium
-      - run: npx playwright test replay stage18 natural-settlement original-lifecycle original-projectiles dina-boulder damage-number-pool stress-stage
+      - run: npx playwright test replay stage18 natural-settlement original-lifecycle original-projectiles dina-boulder damage-number-pool damage-number-batch damage-commands worker-battle-clock offscreen-battle gl-mesh stress-stage
         env:
           STARFALL_PLAYER_RUN: '1'
       - if: failure()

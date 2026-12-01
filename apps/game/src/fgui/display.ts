@@ -1,14 +1,18 @@
 import Phaser from 'phaser';
+import { DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from '../../runtime/ui/damage-popup-packet';
 import { layoutList, layoutLoader } from './layout';
 import type { UiOp, UiTreeNode } from '../../runtime/ui/protocol';
 import { installPhaserViewport } from '../platform/viewport';
 import { toFguiChild } from '../ui/tree';
 import {
   PackageRegistry, type FguiBitmapFont, type FguiChild, type FguiComponent, type FguiDependencies, type FguiPackage, type FguiSprite,
-  type FguiTransitionTrack, type FguiTransitionValue,
+  type FguiTransition, type FguiTransitionTrack, type FguiTransitionValue,
 } from './package';
 import { FguiTransitionPlayback, type FguiTransitionCallbacks } from './transition';
 import { paintUbbColors, parseUbbColors, wrapFguiText } from './ubb';
+import { DamageNumberBlitter } from './damage-number-blitter';
+import { compileDamageTimeline, DamageTimelinePlayback } from './damage-timeline';
+import { damageNumberAtlas } from './damage-number-font';
 
 export interface FguiNode {
   path: string;
@@ -33,6 +37,7 @@ export interface FguiNode {
   };
   controllers: Map<string, number>;
   explicitVisible: boolean;
+  flattenedLabel?: Phaser.GameObjects.Container | DamageNumberBlitter;
   maskOnly?: boolean;
   clip?: FguiNode;
   hasAction?: boolean;
@@ -61,8 +66,17 @@ interface PointerPress {
   dragged: boolean;
 }
 
-const DAMAGE_NUMBERS = new Set(['NormalHitNumberTips', 'CritHitNumberTips', 'GreenHpNumberTips']);
+interface FguiRenderOptions {
+  damageBatch?: boolean;
+  damageFlatten?: boolean;
+  damageTimeline?: boolean;
+  renderer?: 'canvas' | 'webgl';
+}
+
+const DAMAGE_NUMBERS = new Set<string>(DAMAGE_POPUP_NAMES);
+const BATTLE_FGUI_PACKAGE = 'ActivityDungeon1017Battle';
 const DAMAGE_NUMBER_POOL_LIMIT = 96;
+type Playback = Pick<FguiTransitionPlayback<FguiNode>, 'advance' | 'stop' | 'scaled'>;
 
 function nineSliceAxis(
   sourceSize: number,
@@ -105,10 +119,18 @@ export class FguiRuntime {
   private readonly windowLayers = new Map<string, number>();
   private readonly annotations = new WeakMap<FguiNode, Phaser.GameObjects.Text>();
   private readonly componentIds = new Map<number, { view: string; node: FguiNode }>();
-  private readonly transitions = new Map<FguiNode, Map<string, FguiTransitionPlayback<FguiNode>>>();
+  private readonly transitions = new Map<FguiNode, Map<string, Playback>>();
   private readonly damageNumbers = new Map<string, FguiNode[]>();
+  private readonly damageStacks = new Map<number, Set<FguiNode>>();
+  private nextDamageNodeId = 0;
+  private damageDependencies: FguiDependencies | undefined;
+  private readonly damageFrames = new WeakMap<FguiBitmapFont, Map<string, Phaser.Textures.Frame>>();
+  private readonly damageBatch: boolean;
+  private readonly damageFlatten: boolean;
+  private readonly damageTimeline: boolean;
+  private readonly popupTimelines = new WeakMap<FguiTransition, ReturnType<typeof compileDamageTimeline>>();
   private readonly presses = new Map<number, PointerPress>();
-  private readonly transitionBeganAt = new WeakMap<FguiTransitionPlayback<FguiNode>, number>();
+  private readonly transitionBeganAt = new WeakMap<Playback, number>();
   private readonly atlasLoads = new Map<string, Promise<void>>();
   private readonly loadedCharacters = new Set<string>();
   private activeView = '';
@@ -126,13 +148,24 @@ export class FguiRuntime {
     private readonly transparent = false,
     private readonly atlasProgress?: (fraction: number) => void,
     private readonly lazyAssets = false,
-  ) {}
+    private readonly renderOptions: FguiRenderOptions = {},
+  ) {
+    const query = new URLSearchParams(location.search);
+    this.damageBatch = renderOptions.damageBatch ?? query.get('damageBatch') === '1';
+    this.damageFlatten = renderOptions.damageFlatten ?? query.get('damageFlatten') === '1';
+    this.damageTimeline = renderOptions.damageTimeline ?? query.get('damageTimeline') === 'sampled';
+  }
 
   get views(): ReadonlyMap<string, { root: FguiNode }> {
     return this.windowViews;
   }
 
   get renderFps(): number { return this.game?.loop.actualFps ?? 0; }
+
+  confirmSemanticDamage(): void {
+    const canvas = this.game?.canvas;
+    if (canvas && canvas.dataset['damageSemantic'] !== '1') canvas.dataset['damageSemantic'] = '1';
+  }
 
   get topWindow(): string | undefined {
     let top: string | undefined;
@@ -197,7 +230,9 @@ export class FguiRuntime {
     const registry = this.registry!;
     const atlases = new Set<string>();
     let text = '';
+    let prepareDamage = false;
     for (const op of ops) {
+      if (op.op === 'damage-popups') prepareDamage = true;
       if (op.op === 'set' && op.key === 'text') text += String(op.value);
       else if (op.op === 'set' && op.key === 'url' && op.value) {
         const { item } = registry.itemByUrl(String(op.value));
@@ -209,6 +244,15 @@ export class FguiRuntime {
           text += group.text;
         }
       }
+    }
+    if (prepareDamage) {
+      this.damageDependencies ??= {
+        atlases: new Set(DAMAGE_POPUP_NAMES.flatMap(name => [
+          ...registry.dependencies(registry.component(name, BATTLE_FGUI_PACKAGE), BATTLE_FGUI_PACKAGE).atlases,
+        ])),
+        text: '',
+      };
+      for (const atlas of this.damageDependencies.atlases) atlases.add(atlas);
     }
     return this.loadDependencies({ atlases, text });
   }
@@ -272,6 +316,7 @@ export class FguiRuntime {
     if (view === 'MiniGameBattleUIWindow') {
       for (const pool of this.damageNumbers.values()) for (const node of pool) node.container.destroy(true);
       this.damageNumbers.clear();
+      this.damageStacks.clear();
     }
   }
 
@@ -312,26 +357,72 @@ export class FguiRuntime {
   addChild(parentId: number, item: UiTreeNode): FguiNode {
     const parent = this.find(this.componentPath(parentId));
     const pkg = this.registry!.packageById(item.packageId);
-    const name = parent.children.has(item.name) ? `${item.name}:${item.id}` : item.name;
-    const source = toFguiChild(item);
+    return this.addChildSource(parent, toFguiChild(item), pkg);
+  }
+
+  private addChildSource(parent: FguiNode, source: FguiChild, pkg: FguiPackage, flattenPopup = false): FguiNode {
+    const name = parent.children.has(source.name) ? `${source.name}:${source.id}` : source.name;
     const path = this.childPath(parent, name);
-    const reused = this.activeView === 'MiniGameBattleUIWindow' && DAMAGE_NUMBERS.has(item.name)
-      ? this.damageNumbers.get(`${item.packageId}:${item.componentId}`)?.pop() : undefined;
+    const reused = this.activeView === 'MiniGameBattleUIWindow' && DAMAGE_NUMBERS.has(source.name)
+      ? this.damageNumbers.get(`${pkg.package.id}:${source.src}`)?.pop() : undefined;
     const node = reused ?? this.instantiate(source, pkg.package.name, path, parent);
     if (reused) this.rebindDamageNumber(reused, source, path, parent);
+    else if (flattenPopup && this.flattenDamageLabels(node)) this.game!.canvas.dataset['damageFlatten'] = '1';
     parent.children.set(name, node);
     parent.container.add(node.container);
     this.updateGears(node);
     return node;
   }
 
+  addDamagePopups(parentId: number, rows: Float64Array, start: number, count: number): void {
+    const parent = this.find(this.componentPath(parentId));
+    const from = start * DAMAGE_POPUP_WIDTH, end = from + count * DAMAGE_POPUP_WIDTH;
+    if (!Number.isInteger(start) || !Number.isInteger(count) || start < 0 || count < 1 || end > rows.length) {
+      throw new Error('原飘字批次范围无效');
+    }
+    const pkg = this.registry!.package(BATTLE_FGUI_PACKAGE);
+    for (let offset = from; offset < end; offset += DAMAGE_POPUP_WIDTH) {
+      const name = DAMAGE_POPUP_NAMES[rows[offset]!];
+      if (!name) throw new Error('原飘字类型无效');
+      const componentId = pkg.componentIndex[name]!;
+      const definition = pkg.components[componentId]!;
+      const [body] = definition.children!;
+      const originalBody = pkg.components[body!.src!]!;
+      const id = --this.nextDamageNodeId;
+      const target = rows[offset + 1]!;
+      const text = String(rows[offset + 2]!);
+      const node = this.addChildSource(parent, { ...definition, id, src: componentId, packageId: pkg.package.id,
+        x: rows[offset + 3]!, y: rows[offset + 4]!,
+        children: [{ ...body!, children: originalBody.children!.map(child => child.name === 'NumberTxt' ? { ...child, text } : child) }],
+      }, pkg, this.damageFlatten);
+      const stack = this.damageStacks.get(target) ?? new Set<FguiNode>();
+      for (const prior of stack) {
+        const y = prior.y - prior.height / 2;
+        if (this.damageFlatten) this.positionNode(prior, prior.x, y);
+        else this.setPosition(prior.path, prior.x, y);
+      }
+      stack.add(node);
+      this.damageStacks.set(target, stack);
+      if (definition.transitions?.some(transition => transition.name === 'in')) {
+        this.playTransition(id, 'in', { scaled: true, onComplete: () => {
+          stack.delete(node);
+          if (!stack.size && this.damageStacks.get(target) === stack) this.damageStacks.delete(target);
+          this.removeChild(id);
+        } });
+      }
+    }
+    const canvas = this.game!.canvas;
+    if (canvas.dataset['damageCommands'] !== '1') canvas.dataset['damageCommands'] = '1';
+  }
+
   removeChild(id: number): void {
     const node = this.find(this.componentPath(id));
     const parent = node.parent;
     if (!parent) throw new Error(`FGUI 根窗口需要通过 close 关闭：${id}`);
-    for (const [key, child] of parent.children) {
-      if (child === node) parent.children.delete(key);
-    }
+    const key = this.damageFlatten && DAMAGE_NUMBERS.has(node.source.name)
+      ? node.path.slice(parent.path.length + Number(parent.path.length > 0)) : undefined;
+    if (key !== undefined && parent.children.get(key) === node) parent.children.delete(key);
+    else for (const [name, child] of parent.children) if (child === node) parent.children.delete(name);
     this.unregister(node);
     if (this.activeView === 'MiniGameBattleUIWindow' && DAMAGE_NUMBERS.has(node.source.name)) {
       const key = `${node.source.packageId}:${node.source.src}`;
@@ -349,6 +440,35 @@ export class FguiRuntime {
     node.container.destroy(true);
   }
 
+  private flattenDamageLabels(popup: FguiNode): boolean {
+    const body = popup.children.values().next().value;
+    if (!body || popup.children.size !== 1 || body.container.list.length !== body.children.size) return false;
+    // The original popup timeline animates only its body. Static label wrappers can
+    // transfer their translation while their original glyph and nine-slice renderers stay in order.
+    if (popup.definition?.transitions?.some(transition => transition.items.some(track =>
+      track.type === 'Transition' || (track.targetIndex !== -1 && track.targetIndex !== 0)))) return false;
+    const labels = [...body.children.values()].map((label, index) => {
+      const { container, content } = label;
+      if ((label.source.name !== 'NumberTxt' && label.source.name !== 'PicLeft') || label.children.size ||
+          label.source.gears?.length || !label.explicitVisible || container.input || container.mask ||
+          container.scaleX !== 1 || container.scaleY !== 1 || container.rotation !== 0 || container.alpha !== 1 ||
+          container.scrollFactorX !== 1 || container.scrollFactorY !== 1 || container.blendMode !== -1 ||
+          body.container.list[index] !== container || container.list.length !== 1 || container.list[0] !== content ||
+          (!(content instanceof Phaser.GameObjects.Container) && !(content instanceof DamageNumberBlitter)) ||
+          content.x !== 0 || content.y !== 0) return undefined;
+      return { label, container, content };
+    });
+    if (!labels.length || !labels.every(label => label !== undefined)) return false;
+    for (const { label, container, content } of labels) {
+      content.setPosition(container.x, container.y);
+      body.container.replace(container, content);
+      container.removeFromDisplayList();
+      label.flattenedLabel = content;
+      popup.container.once(Phaser.GameObjects.Events.DESTROY, () => container.destroy());
+    }
+    return true;
+  }
+
   private rebindDamageNumber(node: FguiNode, source: FguiChild, path: string, parent: FguiNode): void {
     // These three authored popup types have fixed component trees and no input handlers.
     // The Worker still issues fresh IDs and owns transitions for each hit.
@@ -361,6 +481,7 @@ export class FguiRuntime {
     node.container.setAlpha(source.alpha ?? 1).setAngle(source.rotation ?? 0)
       .setScale(...(source.scale ?? [1, 1])).setVisible(node.explicitVisible);
     this.positionNode(node, source.x ?? 0, source.y ?? 0);
+    node.flattenedLabel?.setPosition(node.container.x, node.container.y);
     node.bitmapText?.draw(source.text ?? '');
     for (const child of source.children ?? []) {
       this.rebindDamageNumber(node.children.get(child.name)!, child, this.childPath(node, child.name), node);
@@ -373,10 +494,14 @@ export class FguiRuntime {
 
   playTransition(id: number, name: string, callbacks: FguiTransitionCallbacks = {}): void {
     const node = this.find(this.componentPath(id));
-    const names = this.transitions.get(node) ?? new Map<string, FguiTransitionPlayback<FguiNode>>();
+    const names = this.transitions.get(node) ?? new Map<string, Playback>();
     names.get(name)?.stop();
     this.transitions.set(node, names);
-    const playback = new FguiTransitionPlayback(node, this.transitionDefinition(node, name), {
+    const definition = this.transitionDefinition(node, name);
+    const sampled = this.damageTimeline && id < 0 && name === 'in' && callbacks.scaled && callbacks.onComplete &&
+      !callbacks.onLabel && DAMAGE_NUMBERS.has(node.source.name) && !node.clip
+      ? this.popupPlayback(node, definition, callbacks.onComplete) : undefined;
+    const playback = sampled ?? new FguiTransitionPlayback(node, definition, {
       child: (owner, track) => track.targetName ? owner.children.get(track.targetName) : undefined,
       definition: (owner, transition) => this.transitionDefinition(owner, transition),
       position: (owner) => [owner.x, owner.y],
@@ -386,6 +511,26 @@ export class FguiRuntime {
     names.set(name, playback);
     this.transitionBeganAt.set(playback, performance.now());
     if (!this.paused && !document.hidden && playback.advance(0)) this.removePlayback(node, name, playback);
+  }
+
+  private popupPlayback(owner: FguiNode, definition: FguiTransition, complete: () => void): DamageTimelinePlayback | undefined {
+    if (!this.popupTimelines.has(definition)) {
+      this.popupTimelines.set(definition, compileDamageTimeline(definition, name =>
+        Phaser.Tweens.Builders.GetEaseFunction(name.replace(/(InOut|In|Out)$/, '.ease$1')) as (progress: number) => number));
+    }
+    const timeline = this.popupTimelines.get(definition);
+    const target = timeline && owner.children.get(timeline.child);
+    if (!timeline || !target) return;
+    const surface = this.game!.canvas;
+    if (surface.dataset['damageTimeline'] !== 'sampled') surface.dataset['damageTimeline'] = 'sampled';
+    return new DamageTimelinePlayback(timeline, (x,y,sx,sy,alpha) => {
+      const container = target.container;
+      if (!container.scene) return;
+      const scaleChanged = !Object.is(container.scaleX,sx) || !Object.is(container.scaleY,sy);
+      if (scaleChanged) container.setScale(sx,sy);
+      if (scaleChanged || !Object.is(target.x,x) || !Object.is(target.y,y)) this.positionNode(target,x,y);
+      if (container.alpha !== alpha) container.setAlpha(alpha);
+    }, complete);
   }
 
   stopTransition(id: number, name: string): void {
@@ -407,7 +552,7 @@ export class FguiRuntime {
     this.transitionTimeScale = scale;
   }
 
-  private removePlayback(node: FguiNode, name: string, playback: FguiTransitionPlayback<FguiNode>): void {
+  private removePlayback(node: FguiNode, name: string, playback: Playback): void {
     const names = this.transitions.get(node);
     if (names?.get(name) !== playback) return;
     names.delete(name);
@@ -528,6 +673,11 @@ export class FguiRuntime {
           reject(new Error(`FGUI 图集加载失败：${this.failures.join(', ')}`));
           return;
         }
+        this.sys.game.canvas.dataset['damageBatch'] = '0';
+        this.sys.game.canvas.dataset['damageSemantic'] = '0';
+        this.sys.game.canvas.dataset['damageCommands'] = '0';
+        this.sys.game.canvas.dataset['damageFlatten'] = '0';
+        this.sys.game.canvas.dataset['damageTimeline'] = 'original';
         runtime.scene = this;
         this.input.on(Phaser.Input.Events.POINTER_MOVE, (pointer: Phaser.Input.Pointer) => runtime.movePress(pointer));
         for (const event of [Phaser.Input.Events.POINTER_UP, Phaser.Input.Events.POINTER_UP_OUTSIDE]) {
@@ -541,7 +691,8 @@ export class FguiRuntime {
       }
     }
     this.game = new Phaser.Game({
-      type: Phaser.AUTO,
+      type: this.renderOptions.renderer === 'canvas' ? Phaser.CANVAS
+        : this.renderOptions.renderer === 'webgl' ? Phaser.WEBGL : Phaser.AUTO,
       parent: this.parent,
       width: 1334,
       height: 750,
@@ -745,6 +896,8 @@ export class FguiRuntime {
     const { pkg, item } = this.registry!.itemByUrl(format.font);
     const font = item.bitmapFont;
     if (!font) throw new Error(`原位图字体尚未准备：${format.font}`);
+    if (this.damageBatch && node.source.name === 'NumberTxt' &&
+        DAMAGE_NUMBERS.has(node.parent?.parent?.source.name ?? '') && this.createDamageNumber(node, pkg, font)) return;
     const container = this.scene!.add.container(0, 0);
     node.content = container;
     let current: string | undefined;
@@ -754,6 +907,62 @@ export class FguiRuntime {
       this.drawBitmapText(node, container, pkg, font, value);
     } };
     node.bitmapText.draw(node.source.text ?? '');
+  }
+
+  private createDamageNumber(node: FguiNode, pkg: FguiPackage, font: FguiBitmapFont): boolean {
+    let frames = this.damageFrames.get(font);
+    if (!frames) {
+      if (!damageNumberAtlas(pkg, font)) return false;
+      frames = new Map(Object.entries(font.glyphs).map(([digit, glyph]) => {
+        const item = pkg.items[glyph.image]!;
+        return [digit, this.imageFrame(item.sprite!, item.id)];
+      }));
+      this.damageFrames.set(font, frames);
+    }
+    const atlasFrames = frames;
+    const blitter = new DamageNumberBlitter(this.scene!, 0, 0, frames.get('0')!.texture.key);
+    const canvas = this.game!.canvas;
+    if (canvas.dataset['damageBatch'] !== '1') canvas.dataset['damageBatch'] = '1';
+    node.content = blitter;
+    let current: string | undefined;
+    node.bitmapText = { draw: (value) => {
+      if (value === current) return;
+      current = value;
+      const format = node.source.textFormat!;
+      const lines = value.split('\n');
+      const height = lines.length * font.lineHeight + (lines.length - 1) * format.lineSpacing;
+      let top = format.verticalAlign === 'Middle' ? (node.height - height) / 2
+        : format.verticalAlign === 'Bottom' ? node.height - height - 2 : 2;
+      const digits = blitter.children.list as Phaser.GameObjects.Bob[];
+      let index = 0;
+      for (const line of lines) {
+        let width = 0;
+        let count = 0;
+        for (const char of line) {
+          const glyph = font.glyphs[char];
+          if (!glyph) continue;
+          width += glyph.advance;
+          count++;
+        }
+        width += Math.max(0, count - 1) * format.letterSpacing;
+        let left = format.align === 'Center' ? (node.width - width) / 2
+          : format.align === 'Right' ? node.width - width - 2 : 2;
+        for (const char of line) {
+          const glyph = font.glyphs[char];
+          if (!glyph) continue;
+          const frame = atlasFrames.get(char)!;
+          const x = left + glyph.x, y = top + glyph.y;
+          const previous = digits[index++];
+          if (previous) previous.setFrame(frame).setPosition(x, y).setVisible(true);
+          else blitter.create(x, y, frame);
+          left += glyph.advance + format.letterSpacing;
+        }
+        top += font.lineHeight + format.lineSpacing;
+      }
+      for (; index < digits.length; index++) digits[index]!.setVisible(false);
+    } };
+    node.bitmapText.draw(node.source.text ?? '');
+    return true;
   }
 
   private drawBitmapText(

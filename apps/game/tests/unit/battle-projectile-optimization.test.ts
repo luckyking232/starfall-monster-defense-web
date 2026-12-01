@@ -161,6 +161,49 @@ describe('original projectile collision', () => {
     expect(compared).toBe('8;8;;8,10001;');
   });
 
+  test('updates native ranks and radius coverage after cleanup and same-length refill before the next fixed step', async () => {
+    const compared = await lua.doString(`
+      local monsters = DenseMonsters()
+      monsters[8] = Monster(8, -64, 0, 0, 20)
+      monsters[22] = Monster(22, -30, 0, 0, 20, true)
+      monsters[60] = Monster(60, 20, 0, 0, 20)
+      local actual, turns
+      turns=0
+      MakeBattle(monsters, function()
+        turns=turns+1
+        if turns==1 then
+          assert(Compare(-40, 0, 0, 12) == '22,8', 'Native order before cleanup')
+          monsters[8].needDestroy = true
+        else
+          actual = Compare(-40, 0, 0, 12)
+        end
+      end)
+      MiniGameBattleSceneMgr.UpdateProcess()
+      assert(#monsters == 79, 'Original post-projectile cleanup removed the defeated monster')
+      local replacement = MiniGameBattleSceneMgr.AddUnit({position={x=-104,y=0,z=0},
+        camp=BATTLE_CAMP_FLAG.RIGHT, radius=60})
+      table.insert(monsters, 1, replacement) -- Original AddMonster places entrants at the front before UpdateProcess.
+      assert(#monsters == 80, 'The next fixed step starts at the previous size')
+      MiniGameBattleControl.curFixedFrame=2
+      MiniGameBattleSceneMgr.UpdateProcess()
+      return actual
+    `);
+    expect(compared).toBe('22,10001');
+  });
+
+  test('retains the original scan when one monster invalidates the center grid', async () => {
+    expect(await lua.doString(`
+      local monsters = DenseMonsters()
+      monsters[5] = Monster(5, 129, 0, 0, 129)
+      MakeBattle(monsters, function()
+        local hits, exact = Compare(0, 0, 0, 1)
+        assert(hits == '5' and exact == #monsters, 'Unsupported native radius must select the original scan')
+      end)
+      MiniGameBattleSceneMgr.UpdateProcess()
+      return true
+    `)).toBe(true);
+  });
+
   test('keeps lightweight battles on the original scan', async () => {
     expect(await lua.doString(`
       local monsters = {Monster(2, 80, 0, 0, 0), Monster(1, 15, 0, 0, 0)}
@@ -215,5 +258,72 @@ describe('original projectile collision', () => {
       return ExactChecks
     `);
     expect(exact).toBe(80);
+  });
+
+  test('chooses the same first unvisited catapult destination within the original twenty', async () => {
+    expect(await lua.doString(`
+      local center = {position={x=0,y=0,z=0}}
+      local choose = MiniGameBattleChoose
+      local monsters = {}
+      for i=1,40 do
+        local monster=Monster(i,i,0,0,20)
+        monster.hitPosition={x=i,y=2,z=0}
+        monsters[i]=monster
+      end
+      MakeBattle(monsters, function() end)
+      local function visited(...)
+        local buff={cachedTargetArray={...},cachedTargetUid={}}
+        for _,uid in ipairs(buff.cachedTargetArray) do buff.cachedTargetUid[uid]=1 end
+        function buff:IsAlreadyInTarget(uid) return self.cachedTargetUid[uid]==1 end
+        return buff
+      end
+      local nearest, sort, copy = choose.GetNearestMonsterForCenterUnit, table.sort, SimpleCopy
+      local fallbackCalls, sorts, copies = 0, 0, 0
+      function choose.GetNearestMonsterForCenterUnit(...)
+        fallbackCalls=fallbackCalls+1
+        return nearest(...)
+      end
+      function table.sort(...) sorts=sorts+1; return sort(...) end
+      function SimpleCopy(value) copies=copies+1; return copy(value) end
+      local function compare(buff,expectedUid,expectedFallback)
+        ExactChecks=0
+        fallbackCalls,sorts,copies=0,0,0
+        local found=__WebFindFeinisiCatapultTarget(center,buff)
+        assert(fallbackCalls==expectedFallback, 'Only uncertain native ordering uses full sort')
+        local actualCopies,actualSorts=copies,sorts
+        local original
+        for _,candidate in ipairs(OriginalNearest(center,20)) do
+          if not buff:IsAlreadyInTarget(candidate.uid) then original=candidate; break end
+        end
+        assert((found and found.uid)==(original and original.uid), 'Native target, exact order and cutoff')
+        if expectedUid then assert(found.uid==expectedUid, 'Fixture target') end
+        if original then
+          assert(found.position.x==original.position.x and found.hitPosition.x==original.hitPosition.x)
+          assert(found.position~=monsters[found.uid].position and found.hitPosition~=monsters[found.uid].hitPosition)
+        end
+        if expectedFallback==0 then
+          assert(actualSorts==0 and actualCopies==(found and 1 or 0), 'Only deep-copy the selected target')
+        end
+        return found
+      end
+      compare(visited(1,2,4),3,0)
+      local firstN={}
+      for i=1,19 do firstN[i]=i end
+      compare(visited(table.unpack(firstN)),20,0)
+      firstN[20]=20
+      assert(compare(visited(table.unpack(firstN)),nil,1)==nil, 'Rank 21 is excluded')
+      firstN[20]=31
+      compare(visited(table.unpack(firstN)),20,1)
+
+      -- Equal distance and distinct X still have a unique native ordering.
+      monsters[1].position={x=0.6,y=0.8,z=0}
+      monsters[2].position={x=-0.6,y=0.8,z=0}
+      compare(visited(),2,0)
+      -- Equal X joins a distance tie created by the original four-decimal truncation.
+      monsters[1].position={x=-0.6,y=-0.800001,z=0}
+      compare(visited(),nil,1)
+      compare(visited(2),1,0)
+      return true
+    `)).toBe(true);
   });
 });

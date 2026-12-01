@@ -30,7 +30,13 @@ const candidateStepBudget = process.env.STARFALL_RULE_CANDIDATE_STEP_BUDGET === 
 if (candidateStepBudget !== undefined && (!Number.isSafeInteger(candidateStepBudget) || candidateStepBudget < 1)) {
   throw new Error('STARFALL_RULE_CANDIDATE_STEP_BUDGET must be a positive integer');
 }
+const candidateSettings = {
+  compactWorldPackets: process.env.STARFALL_RULE_CANDIDATE_WORLD_PACKET === 'compact',
+  semanticDamage: process.env.STARFALL_RULE_CANDIDATE_DAMAGE === 'semantic',
+  workerBattleClock: process.env.STARFALL_RULE_CANDIDATE_CLOCK === 'worker',
+};
 const evidence = path.resolve(outputDir);
+const seed = 70441022;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const writeJson = (name, data) => writeFileSync(path.join(evidence, name), JSON.stringify(data, null, 2) + '\n');
 mkdirSync(evidence, { recursive: true });
@@ -53,19 +59,33 @@ async function buildHost(root, label) {
     hostBundleSha256: sha256(readFileSync(destination)),
     diagnosticsSha256: sha256(readFileSync(new URL('./lib/rule-trace.lua', import.meta.url))),
     presentationDiagnosticsSha256: sha256(readFileSync(new URL('./lib/presentation-evidence.ts', import.meta.url))),
+    replayHarnessSha256: sha256(readFileSync(new URL('./lib/rule-replay.mjs', import.meta.url))),
   };
+  let decodeWorldPacket;
+  if (label === 'candidate' && candidateSettings.compactWorldPackets) {
+    const codecFile = path.join(evidence, 'candidate-world-decoder.mjs');
+    const codec = await rolldown({ input: path.join(app, 'runtime/ui/battle-packet.ts'), platform: 'node' });
+    try {
+      await codec.write({ file: codecFile, format: 'esm' });
+    } finally {
+      await codec.close();
+    }
+    decodeWorldPacket = (await import(pathToFileURL(codecFile).href)).decodeBattlePacket;
+    metadata.worldDecoderSha256 = sha256(readFileSync(codecFile));
+  }
   writeJson(label + '-build.json', metadata);
-  return { createHost: (await import(pathToFileURL(destination).href)).createOriginalUiHost, publicDir: path.join(app, 'public') };
+  return { createHost: (await import(pathToFileURL(destination).href)).createOriginalUiHost,
+    publicDir: path.join(app, 'public'), decodeWorldPacket };
 }
 
 async function capture(label, name, host, scenario) {
   const filename = path.join(evidence, `${label}-${name}.ndjson`);
   const fd = openSync(filename, 'w');
-  const result = { trace: filename + '.gz', scenario };
+  const result = { trace: filename + '.gz', scenario, seed };
   const presentation = createPresentationEvidence(name === 'stress');
   try {
     const { seedCalls, inputs, summary } = await replayRules({
-      ...host, seed: 70441022, ...scenario, writeRecord: raw => writeSync(fd, raw + '\n'), observeEvent: presentation.observe,
+      ...host, seed, ...scenario, writeRecord: raw => writeSync(fd, raw + '\n'), observeEvent: presentation.observe,
     });
     Object.assign(result, { seedCalls, inputs, summary });
   } catch (error) {
@@ -121,14 +141,14 @@ const reference = await buildHost(referenceRoot, 'reference');
 const candidate = await buildHost(candidateRoot, 'candidate');
 const report = {};
 for (const name of names) {
-  const scenario = scenarios[name];
+  const scenario = { ...scenarios[name], matchWorkerCadence: candidateSettings.workerBattleClock };
   const first = await capture('reference', name, reference, scenario);
-  const second = await capture('candidate', name, candidate, { ...scenario, stepBudget: candidateStepBudget });
+  const second = await capture('candidate', name, candidate, { ...scenario, ...candidateSettings, stepBudget: candidateStepBudget });
   const comparison = await compareFiles(first.trace, second.trace);
   const audioDifference = firstRuleDifference(first.audio, second.audio);
   const visualDifference = firstRuleDifference(first.appearance, second.appearance);
   const battleSfx = first.audio.filter(({ event }) => event.kind === 'sfx' && event.frame > 0).length;
-  report[name] = { ...comparison, reference: first.summary, candidate: second.summary,
+  report[name] = { ...comparison, seed, candidateSettings, reference: first.summary, candidate: second.summary,
     presentation: {
       audioCues: first.audio.length, battleSfx, audioDifference, sampledVisualFrames: first.appearance.length, visualDifference,
       referenceFile: first.presentation.file, candidateFile: second.presentation.file,
@@ -136,7 +156,13 @@ for (const name of names) {
     referenceError: first.error, candidateError: second.error };
   console.log(name, JSON.stringify(report[name]));
   const files = new Set([...Object.keys(first.inputs ?? {}), ...Object.keys(second.inputs ?? {})]);
-  const differingInput = [...files].find(file => first.inputs?.[file]?.payloadSha256 !== second.inputs?.[file]?.payloadSha256);
+  const differingInput = [...files].find(file => {
+    let originalHash = first.inputs?.[file]?.payloadSha256;
+    if (!originalHash && candidateSettings.compactWorldPackets && file === 'assets/effects/mesh-effects.json') {
+      originalHash = sha256(readFileSync(path.join(reference.publicDir, file)));
+    }
+    return originalHash !== second.inputs?.[file]?.payloadSha256;
+  });
   if (differingInput) {
     report[name].firstDifferentOriginalInput = differingInput;
     process.exitCode = 1;

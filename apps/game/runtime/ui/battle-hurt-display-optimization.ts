@@ -10,11 +10,18 @@ const batchedStackShift = String.raw`  local stackIds = {}
   end
   __HostCall('battle.hurt.shiftStack', table.concat(stackIds, ','))`;
 
+const originalPopup = '  local hurtObject, text\n  hurtObject, text = GetHurtNumRes(hurt_type)';
+const semanticPopup = String.raw`  if __HostCall('battle.hurt.show', hurt_type, math.floor(math.abs(num)),
+      math.floor(pt.x), math.floor(pt.y - 40), bindObject.uid) then return end
+`;
+
 // Apply to the verified original Lua source before it is required by the host.
-export function adaptHurtNumberDisplay(source: string): string {
+export function adaptHurtNumberDisplay(source: string, semantic = false): string {
   const normalized = source.replaceAll('\r\n', '\n');
   if (normalized.split(originalStackShift).length !== 2) return source;
-  return normalized.replace(originalStackShift, batchedStackShift);
+  const stacked = normalized.replace(originalStackShift, batchedStackShift);
+  if (!semantic || stacked.split(originalPopup).length !== 2) return stacked;
+  return stacked.replace(originalPopup, semanticPopup + originalPopup);
 }
 
 export function shiftHurtNumberStack(

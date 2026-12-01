@@ -23,3 +23,13 @@ test('draws all sprites when no effects were sampled', () => {
     (start, end) => drawn.push([start, end]), () => { throw new Error('Unexpected effect draw'); });
   expect(drawn).toEqual([[0, 1]]);
 });
+
+test('joins consecutive effect orders only until another sprite must be drawn', () => {
+  const sprites = [{ sortingLayer: 0, sortingOrder: 5, sortDepth: 0 },
+    { sortingLayer: 1, sortingOrder: 0, sortDepth: 0 }];
+  const effects = [1, 2, 5, 5, 6, 8].map(order => ({ order }));
+  const drawn: (string | number)[][] = [];
+  visitWorldLayers(sprites, effects, (a, b) => drawn.push(['sprites', a, b]),
+    (a, b) => drawn.push(['effects', a, b]), true);
+  expect(drawn).toEqual([['effects', 0, 2], ['sprites', 0, 1], ['effects', 2, 6], ['sprites', 1, 2]]);
+});

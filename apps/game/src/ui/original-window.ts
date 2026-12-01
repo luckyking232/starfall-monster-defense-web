@@ -9,6 +9,7 @@ export class OriginalUiWindow {
   private chain = Promise.resolve();
   private disposed = false;
   private failure: Error | null = null;
+  private presentedBattle: number | undefined;
 
   constructor(
     parent: HTMLElement,
@@ -20,7 +21,7 @@ export class OriginalUiWindow {
   ) {
     this.runtime = new FguiRuntime(parent, (action) => {
       if (action.componentId === undefined || this.disposed) return;
-      void this.client.click(action.componentId).catch((error: unknown) => this.fail(error));
+      void this.client.click(action.componentId, this.presentedBattle).catch((error: unknown) => this.fail(error));
     }, true, atlasProgress, true);
     this.unsubscribe = client.onMessage((message) => {
       this.chain = this.chain.then(() => this.receive(message));
@@ -56,21 +57,29 @@ export class OriginalUiWindow {
       if (message.type === 'open') {
         await this.beforeShown?.(message.window);
         await this.runtime.showTree(message.window, message.tree);
-        if (!this.disposed) void this.client.windowShown(message.rootId).catch((error: unknown) => this.fail(error));
+        if (!this.disposed) void this.client.windowShown(message.rootId, message.battleEpoch).catch((error: unknown) => this.fail(error));
       } else if (message.type === 'ops') {
         const assets = this.runtime.prepareOps(message.ops);
         if (assets) await assets;
         if (this.disposed) return;
-        for (const op of message.ops) this.apply(op);
+        for (const op of message.ops) this.apply(op, message.battleEpoch, message.damage);
       } else if (message.type === 'close') this.runtime.close(message.window);
-      else if (message.type === 'event') this.onEvent(message.event);
+      else if (message.type === 'event') {
+        if (message.event.name === 'start-battle') this.presentedBattle = message.event.battleEpoch;
+        this.onEvent(message.event);
+      }
       else if (message.type === 'error') this.fail(new Error(`${message.code}: ${message.message}`));
     } catch (error) {
       this.fail(error);
     }
   }
 
-  private apply(op: UiOp): void {
+  private apply(op: UiOp, battleEpoch?: number, damage?: Float64Array): void {
+    if (op.op === 'damage-popups') {
+      if (!damage) throw new Error('原飘字批次缺少数据');
+      this.runtime.addDamagePopups(op.id, damage, op.start, op.count);
+      return;
+    }
     if (op.op === 'child-add') {
       this.runtime.addChild(op.id, op.item);
       return;
@@ -80,9 +89,10 @@ export class OriginalUiWindow {
       return;
     }
     if (op.op === 'transition-play') {
+      if (op.playId < 0) this.runtime.confirmSemanticDamage();
       const report = (label?: string) => {
         if (this.disposed || this.failure) return;
-        void this.client.transition(op.playId, label).catch((error: unknown) => this.fail(error));
+        void this.client.transition(op.playId, label, battleEpoch).catch((error: unknown) => this.fail(error));
       };
       this.runtime.playTransition(op.id, op.name, {
         scaled: op.scaled === true,

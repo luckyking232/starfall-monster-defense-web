@@ -11,7 +11,7 @@ export function glFailure(gl: WebGLRenderingContext, message: string, code?: num
 export class GlContextRecovery {
   private pending: {ready: Promise<void>; resume: () => void} | undefined;
 
-  constructor(private readonly canvas: HTMLCanvasElement, private readonly gl: WebGLRenderingContext,
+  constructor(private readonly canvas: HTMLCanvasElement | OffscreenCanvas, private readonly gl: WebGLRenderingContext,
     private readonly invalidate: () => void, private readonly restore: () => void) {
     canvas.addEventListener('webglcontextlost', this.lost);
     canvas.addEventListener('webglcontextrestored', this.restored);

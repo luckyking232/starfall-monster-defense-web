@@ -102,6 +102,119 @@ describe('OriginalUiClient', () => {
     expect(client.sessionId).toBe(SESSION);
   });
 
+  test.each(['', '?linearCatapult=0', '?linearCatapult=1'])('opts into linear catapult only with =1 (%s)', async search => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true, value: Object.assign(new EventTarget(), { location: { search } }),
+    });
+    try {
+      const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', new ProgressStore(null));
+      await client.init({ gameplay: true, activityStartStamp: 1_700_000_000, serverNowStamp: 1_764_000_000 });
+      expect(FakeWorker.instances[0]?.posted[0]?.['linearCatapult']).toBe(search.endsWith('=1'));
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
+  test('decodes ordered visual rows only for the current battle and checks the last sequence', async () => {
+    const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
+    await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});
+    const worker = FakeWorker.instances[0]!;
+    worker.emit({protocol:UI_PROTOCOL, session:SESSION, type:'event',
+      event:{name:'start-battle',battleEpoch:4,stageId:78000021,stress:true}});
+    const received: UiHostMessage[] = [];
+    client.onMessage(message => received.push(message));
+    const packet = {protocol:UI_PROTOCOL, session:SESSION, type:'visual-packet', battleEpoch:4, visualSequence:2,
+      rows:'[["unit-death",21,1,80,false],["trail-frame",21,2,[]]]'} as const;
+    worker.emit({...packet,battleEpoch:3,rows:'expired'});
+    expect(received).toHaveLength(0);
+    worker.emit(packet);
+    expect(received).toMatchObject([{type:'event',event:{name:'visual-history',events:[
+      {kind:'unit-death',sequence:1,uid:80},{kind:'trail-frame',sequence:2,models:[]},
+    ]}}]);
+    expect(()=>worker.emit({...packet,visualSequence:3})).toThrow('Incomplete battle visual history');
+    await client.dispose();
+  });
+
+  test.each(['', '?buffTargetUidSnapshot=0', '?buffTargetUidSnapshot=1'])('opts into private Leticia recipients only with =1 (%s)', async search => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true, value: Object.assign(new EventTarget(), { location: { search } }),
+    });
+    try {
+      const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', new ProgressStore(null));
+      await client.init({ gameplay: true, activityStartStamp: 1_700_000_000, serverNowStamp: 1_764_000_000 });
+      expect(FakeWorker.instances[0]?.posted[0]?.['buffTargetUidSnapshot']).toBe(search.endsWith('=1'));
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
+  test('expands repeated audio into the exact original listener order and ignores old sessions', async () => {
+    const client=new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
+    await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});
+    const worker=FakeWorker.instances[0]!;
+    const heard:UiHostMessage[]=[];
+    client.onMessage(message=>heard.push(message));
+    const env={protocol:UI_PROTOCOL,session:SESSION} as const;
+    const repeat={...env,type:'audio-impact-repeats',frame:24,path:'cue_hit',hits:[[12,17],[13]]} as const;
+    worker.emit({...repeat,session:'expired'});
+    worker.emit({...env,type:'event',event:{name:'audio-play',kind:'sfx',id:11,frame:24,path:'cue_hit'}});
+    worker.emit(repeat);
+    worker.emit({...env,type:'event',event:{name:'audio-stop',id:11}});
+    expect(heard).toStrictEqual([
+      {...env,type:'event',event:{name:'audio-play',kind:'sfx',id:11,frame:24,path:'cue_hit'}},
+      {...env,type:'event',event:{name:'audio-play',kind:'sfx',id:12,emitter:17,frame:24,path:'cue_hit'}},
+      {...env,type:'event',event:{name:'audio-play',kind:'sfx',id:13,frame:24,path:'cue_hit'}},
+      {...env,type:'event',event:{name:'audio-stop',id:11}},
+    ]);
+    await client.dispose();
+  });
+
+  test('a new battle starts with an independent delta history and rejects stale rows', async () => {
+    const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js',new ProgressStore(new MemoryStorage()));
+    await client.init({gameplay:true,activityStartStamp:1,serverNowStamp:2});
+    const worker = FakeWorker.instances[0]!;
+    const env = {protocol:UI_PROTOCOL, session:SESSION} as const;
+    const start = (battleEpoch: number) => worker.emit({...env, type:'event',
+      event:{name:'start-battle',battleEpoch,stageId:78000021,stress:true}});
+    const visual = (battleEpoch: number, visualSequence: number, rows: string) =>
+      worker.emit({...env, type:'visual-packet', battleEpoch, visualSequence, rows});
+    const received: UiHostMessage[] = [];
+    client.onMessage(message => received.push(message));
+    start(4);
+    visual(4,1,'[["trail-delta",1,1,[],[[6,"old",1,true,3,0,0]],[[0,0]]]]');
+    expect(() => visual(4,3,'[["trail-delta",2,3,[6],[],[]]]')).toThrow(/out-of-order/);
+    visual(4,2,'[["trail-delta",2,2,[],[],[[1,0.033333333333333]]]]');
+    start(5);
+    visual(4,3,'expired');
+    expect(() => visual(5,1,'[["trail-delta",1,1,[],[[6,true,3,0,0]],[]]]')).toThrow(/unknown trail/);
+    visual(5,1,'[["trail-delta",1,1,[],[[6,"new",1,true,4,0,0]],[[0,0]]]]');
+    expect(received.at(-1)).toMatchObject({type:'event',event:{name:'visual-history',battleEpoch:5,events:[
+      {kind:'trail-frame',frame:1,sequence:1,models:[{instance:6,path:'new',age:0,position:{x:4,y:0,z:0}}]},
+    ]}});
+    await client.dispose();
+  });
+
+  test.each(['', '?buffDispatch=original', '?buffDispatch=indexed', '?buffDispatch=unknown'])(
+    'selects the indexed buff dispatcher only on exact opt-in (%s)', async search => {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true, value: Object.assign(new EventTarget(), { location: { search } }),
+      });
+      try {
+        const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', new ProgressStore(null));
+        await client.init({ gameplay: true, activityStartStamp: 1_700_000_000, serverNowStamp: 1_764_000_000 });
+        expect(FakeWorker.instances[0]?.posted[0]?.['buffDispatch']).toBe(
+          search === '?buffDispatch=indexed' ? 'indexed' : 'original');
+      } finally {
+        if (previous) Object.defineProperty(globalThis, 'window', previous);
+        else Reflect.deleteProperty(globalThis, 'window');
+      }
+    });
+
   test('each initialization reads the supplied session progress store', async () => {
     const progress = new ProgressStore(null);
     const client = new OriginalUiClient('https://app.test/assets/ui-host-worker.js', progress);

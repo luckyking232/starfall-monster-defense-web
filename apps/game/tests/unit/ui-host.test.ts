@@ -1,9 +1,10 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import {
   createOriginalUiHost,
   type LuaEngineLike,
@@ -11,6 +12,7 @@ import {
   type UiHostIo,
 } from '../../runtime/ui/host';
 import { UI_PRELUDE_LUA } from '../../runtime/ui/prelude';
+import { AudioImpactTransport } from '../../runtime/ui/audio-impact-transport';
 import { STRESS_LOADOUT_LUA } from '../../runtime/ui/stress-loadout';
 import { stressMonsterTarget } from '../../src/content/stress-stage';
 import type { RuleState } from '../../src/engine/protocol';
@@ -22,6 +24,12 @@ import type {
   UiTreeNode,
 } from '../../runtime/ui/protocol';
 import { UI_PROTOCOL, type UiHostMessage } from '../../runtime/ui/protocol';
+import { decodeBattlePacket } from '../../runtime/ui/battle-packet';
+import { BattleTrailDeltaDecoder, BattleVisualJournal, readBattleVisualEvents, takeBattleVisualHistory } from '../../runtime/ui/battle-visual-history';
+import { BattleStepPoseDecoder } from '../../runtime/ui/battle-step-pose';
+import { BattleSourcePoseDecoder, normalizeSourcePoseClock } from '../../runtime/ui/battle-source-pose-wire';
+import { DirectBattleSink, type DirectDrawReceipt, type DirectToRender } from '../../runtime/ui/direct-battle-port';
+import type { BattleVisualEvent } from '../../runtime/ui/battle-visual-history';
 import stageOracle from '../support/stage-outcomes.json';
 
 // 显式测试时间（仅测试用，不代表产品排期）：活动开始于 2023-11-14T22:13:20Z，
@@ -130,6 +138,109 @@ async function makeHost(collector: Collector, overrides: Partial<Parameters<type
   await host.init(1);
   return host;
 }
+
+test('ordinary Lua fixed steps flush repeated impacts with telemetry off and preserve native sound IDs', async () => {
+  const collector=new Collector();
+  const transport=new AudioImpactTransport(collector.post);
+  const io=nodeIo(), create=io.createLuaEngine;
+  let lua!:LuaEngineLike;
+  let flushed=0;
+  io.createLuaEngine=async (vendor,wasm)=>lua=await create(vendor,wasm);
+  const host=await makeHost(collector,{gameplay:true,ruleTelemetry:false,io,
+    postMessage:(message,transfers)=>transport.send(message,transfers),
+    flushAudioImpacts:()=>{flushed++;transport.flush();}});
+  try {
+    await host.click(81,host.session,pathOf(collector.lastOpen('Activity17MiniGame2MainWindow').tree,'Main','StartBtn').id);
+    const chooser=pathOf(collector.lastOpen('Activity17MiniGameChoice2Window').tree,'Main','TipsList');
+    await host.click(82,host.session,child(collector.lastListItems(chooser.id)[0]!,'Tips1Btn').id);
+    await finishIntro(collector,host);
+    expect(collector.events().some(event=>event.name==='start-battle' && !event.stress)).toBe(true);
+    await lua.doString(`
+      TestImpactIds={}
+      UpdateManager.AddFixedUpdateHandler(function()
+        MiniGameBattleControl.curFixedFrame=MiniGameBattleControl.curFixedFrame+1
+        local path='event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000104_hit'
+        for i=1,3 do
+          local id=SoundUtil.PlaySfxInBattle(path,nil,{instance=20+i})
+          TestImpactIds[#TestImpactIds+1]=id
+        end
+      end)
+    `);
+    const before=collector.messages.length, startingFlush=flushed;
+    await host.present(83,host.session,{kind:'tick',ms:70});
+    type Impact = Extract<UiEvent,{name:'audio-play'}> | Extract<UiHostMessage,{type:'audio-impact-repeats'}>;
+    const impacts=collector.messages.slice(before).flatMap<Impact>(message=>message.type==='audio-impact-repeats' ? [message] :
+      message.type==='event' && message.event.name==='audio-play' ? [message.event] : []);
+    expect(impacts.map(row=>row.frame)).toEqual([1,1,2,2]);
+    expect(impacts[1]).toMatchObject({type:'audio-impact-repeats',hits:[[expect.any(Number),22],[expect.any(Number),23]]});
+    const ids=impacts.flatMap(row=>'hits' in row ? row.hits.map(hit=>hit[0]) : [row.id]);
+    expect(ids).toEqual(JSON.parse(String(await lua.doString('return __JsonEncode(TestImpactIds)'))));
+    expect(flushed-startingFlush).toBe(2);
+    expect(collector.events().some(event=>event.name==='rule-steps')).toBe(false);
+  } finally { await host.dispose(); }
+},15000);
+
+test.each([false, true])('reports installed and exercised linear catapult separately (%s)', async linearCatapult => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let lua!: LuaEngineLike, installed = false;
+  io.createLuaEngine = async (vendor, wasm) => {
+    lua = await create(vendor, wasm);
+    return {
+      global: lua.global,
+      doString(source) {
+        if (source.includes('local nextUnit = __WebFindFeinisiCatapultTarget(unit, tempBuff)')) installed = true;
+        return lua.doString(source);
+      },
+    };
+  };
+  const host = await makeHost(collector, { gameplay: true, linearCatapult, io });
+  try {
+    const uses = () => collector.events().filter(event => event.name === 'linear-catapult-used');
+    expect(collector.byType('ready')[0]?.linearCatapult).toBe(linearCatapult);
+    expect(installed).toBe(linearCatapult);
+    expect(uses()).toEqual([]);
+    await lua.doString(`
+      ClearMiniGameBattleScene()
+      MiniGameBattleScene.aliveMonsterList={{uid=1,position={x=1,y=0,z=0}}}
+      local center={position={x=0,y=0,z=0}}
+      local buff={cachedTargetArray={},IsAlreadyInTarget=function() return false end}
+      assert(__WebFindFeinisiCatapultTarget(center,buff).uid==1)
+      assert(__WebFindFeinisiCatapultTarget(center,buff).uid==1)
+    `);
+    expect(uses()).toHaveLength(linearCatapult ? 1 : 0);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test.each([false, true])('reports real Leticia UID snapshots separately from installing them (%s)', async buffTargetUidSnapshot => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const host = await makeHost(collector, { gameplay: true, buffTargetUidSnapshot, buffDispatch: 'indexed', linkedBuffLedger: true, io });
+  try {
+    expect(collector.byType('ready')[0]?.buffTargetUidSnapshot).toBe(buffTargetUidSnapshot);
+    const uses = () => collector.events().filter(event => event.name === 'buff-target-uid-snapshot-used');
+    expect(uses()).toEqual([]);
+    await lua.doString(`
+      MiniGameBattleScene={cardList={{uid=11},{uid=21}}}
+      local applied={}
+      MiniGameBattleMgr.GetRandom=function() return 10000 end
+      TableData.GetConfig=function(id) return {id=id} end
+      MiniGameBattleBuff.NewBuff=function(id,from,to)
+        applied[#applied+1]=id..':'..to.unitUid
+      end
+      local buffs={'78040521:3004:10000','78040522:3004:10000'}
+      MiniGameBattleBuffMgr.AnalysisBuffList(buffs,{unitUid=11},{},true,{})
+      assert(table.concat(applied,',')=='78040521:11,78040521:21,78040522:11,78040522:21')
+      MiniGameBattleBuffMgr.AnalysisBuffList(buffs,{unitUid=11},{},true,{})
+    `);
+    expect(uses()).toEqual(buffTargetUidSnapshot ? [
+      { name: 'buff-target-uid-snapshot-used', buffId: 78040521, targetCount: 2 },
+      { name: 'buff-target-uid-snapshot-used', buffId: 78040522, targetCount: 2 },
+    ] : []);
+  } finally { await host.dispose(); }
+}, 15000);
 
 test('mounted list resizes keep the common prefix and release discarded nodes and their Lua work', async () => {
   const collector = new Collector();
@@ -433,6 +544,1218 @@ async function finishIntro(collector: Collector, host: OriginalUiHost): Promise<
   await host.present(6,session,{kind:'transition',playId:intro});
   await host.present(7,session,{kind:'transition',playId:latest('up')});
 }
+
+test('the original cold start can cross the snapshot backlog while the render owner is busy', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay:true, workerBattleClock:true, publishSteps:4, publishMode:'step-pose',
+    sourcePosePackets:true, sourceFullPackets:true, serializedVisuals:true, trailHistoryDelta:true,
+    compactWorldPackets:true, directBattleRender:true, worldPacketPool:true, monotonicNow:() => now });
+  const {port1,port2}=new MessageChannel();
+  const key={ session:host.session, stageId:78000021, epoch:1, route:1 };
+  const deferred: DirectToRender[]=[];
+  const drawn: DirectDrawReceipt[]=[];
+  let busy=true;
+  const sink=new DirectBattleSink(key,(message,transfer=[])=>port2.postMessage(message,transfer),
+    ()=>performance.timeOrigin+performance.now(),receipt=>drawn.push(receipt));
+  port2.onmessage=({data}:MessageEvent<DirectToRender>)=>{
+    if(busy&&data.kind!=='connect') deferred.push(data);
+    else sink.receive(data);
+  };
+  try {
+    await host.present(810,host.session,{kind:'start-stress'});
+    host.bindDirectRender(key,port1,0);
+    await vi.waitFor(()=>expect(collector.events().some(event=>event.name==='direct-render-ready')).toBe(true));
+    await host.present(811,host.session,{kind:'presentation-ready'});
+    for(let i=0;i<48;i++) {
+      now+=1000/60;
+      await host.advanceBattle();
+    }
+    const boundaries=collector.events().filter(event=>event.name==='world-direct-published');
+    expect(boundaries).toHaveLength(48);
+    expect(boundaries.every(event=>event.frame===0&&event.packetKind===undefined)).toBe(true);
+    expect(boundaries.at(-1)).toMatchObject({ superseded:47, forwarded:1, ownerReturns:0 });
+    expect(collector.events().some(event=>event.name==='direct-render-fallback')).toBe(false);
+    await vi.waitFor(()=>expect(deferred.filter(message=>message.kind==='pose')).toHaveLength(1));
+    busy=false;
+    for(const message of deferred) sink.receive(message);
+
+    await finishIntro(collector,host);
+    now+=1000/15;
+    while(await host.advanceBattle()) { /* Send every original step to the now responsive owner. */ }
+    await vi.waitFor(()=>expect(drawn.at(-1)?.frame).toBeGreaterThan(0));
+    expect(drawn[0]).toMatchObject({frame:0,drawSequence:1});
+    expect(collector.byType('world-packet')).toEqual([]);
+    expect(collector.events().some(event=>event.name==='rule-steps'||event.name==='direct-render-fallback')).toBe(false);
+  } finally {
+    port1.close();
+    port2.close();
+    await host.dispose();
+  }
+});
+
+test.each([false,true])('the original Worker transfers direct poses once and returns to shared packets (damage commands %s)', async damageCommands => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let now = 0;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const host = await makeHost(collector, { gameplay:true, workerBattleClock:true, publishSteps:4, publishMode:'step-pose',
+    sourcePosePackets:true, sourceFullPackets:true, serializedVisuals:true, trailHistoryDelta:true,
+    compactWorldPackets:true, directBattleRender:true, worldPacketPool:true, semanticDamage:!damageCommands, damageCommands, ruleTelemetry:true,
+    io, monotonicNow:() => now });
+  const { port1, port2 } = new MessageChannel();
+  const receipt: DirectDrawReceipt[] = [];
+  const key = { session:host.session, stageId:78000021, epoch:1, route:2 };
+  const visual: BattleVisualEvent[] = [];
+  const sink = new DirectBattleSink(key, (message, transfer = []) => port2.postMessage(message, transfer), (_state, history) => {
+    visual.push(...history);
+    return performance.timeOrigin + performance.now();
+  }, draw => receipt.push(draw));
+  port2.onmessage = ({data}: MessageEvent<DirectToRender>) => sink.receive(data);
+  try {
+    await host.present(810, host.session, { kind:'start-stress' });
+    host.bindDirectRender(key, port1, 50);
+    await vi.waitFor(() => expect(collector.events().some(event => event.name === 'direct-render-ready')).toBe(true));
+    await host.present(811, host.session, { kind:'presentation-ready' });
+    await finishIntro(collector, host);
+    const opsAtStart = collector.ops().length;
+    const batchesAtStart = collector.byType('ops').length;
+    const native = JSON.parse(String(await lua.doString(`
+      DirectExpiryCount=0
+      local base='assets/art/effects/prefab/ui_prefab/minigame/minigame022/'
+      local target={uid=100000,UIPosition={x=313.99,y=181.5},cachedDisplayHurtTips={}}
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_HURT,-12.9,target)
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.CRI_HURT,456,target)
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_TREATMENT,78,target)
+      local effect=ResourceManager.Instantiate(base..'minigame022_10000118_frost.prefab')
+      EffectUtil.SetAutoDestroyCallback(effect,function() end)
+      ResourceManager.DestroyGameObject(effect)
+      local expiring=ResourceManager.Instantiate(base..'minigame022_10000118_frost.prefab')
+      EffectUtil.SetAutoDestroyCallback(expiring,function()
+        DirectExpiryCount=DirectExpiryCount+1
+        local next=ResourceManager.Instantiate(base..'minigame022_monster_appear.prefab')
+        DirectFollowup=next.instance
+        EffectUtil.SetAutoDestroyCallback(next,function() end)
+        MiniGameBattleActionDisplay.PlaySound(70940054, MiniGameBattleScene.allUnit[1].model)
+      end)
+      expiring.endFrame=4
+      return __JsonEncode({transient=effect.instance,expiring=expiring.instance})
+    `)));
+    now = 100;
+    while (await host.advanceBattle()) { /* Let the independent owner decode every source delta. */ }
+    await vi.waitFor(() => expect(receipt.at(-1)?.frame).toBe(6));
+    expect(receipt.map(row => row.frame)).toEqual([1,2,3,4,5,6]);
+    expect(receipt[0]).toMatchObject({ key, submitId:51, counts:{opponents:expect.any(Number)} });
+    expect(visual.filter(event => 'instance' in event && event.instance === native.transient).map(event => event.kind)).toEqual(['effect-begin','effect-end']);
+    expect(await lua.doString('return DirectExpiryCount')).toBe(1);
+    const followup = await lua.doString('return DirectFollowup');
+    const expiration = visual.find(event => event.kind === 'effect-end' && event.instance === native.expiring)!;
+    expect(expiration.frame).toBe(4);
+    expect(visual.find(event => event.kind === 'effect-begin' && event.instance === followup)).toMatchObject({ frame:4, sequence:expiration.sequence+1 });
+    expect(collector.events().filter(event => event.name === 'audio-play' && event.frame === 4 &&
+      event.path === 'event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000118_tianfu')).toHaveLength(1);
+    expect(collector.byType('world-packet')).toEqual([]);
+    expect(collector.events().some(event => event.name === 'visual-history')).toBe(false);
+    const published = () => collector.events().filter(event => event.name === 'world-direct-published');
+    expect(published().map(event => event.frame)).toEqual([1,2,3,4,5,6]);
+    expect(published().filter(event=>event.packetKind==='source-journal').length).toBeGreaterThan(2);
+    const popups = collector.ops().slice(opsAtStart).filter(op => op.op === 'child-add').filter(op =>
+      ['12','456','78'].includes(op.item.children[0]?.children.find(label => label.name === 'NumberTxt')?.text ?? ''));
+    if (damageCommands) {
+      expect(popups).toEqual([]);
+      const batch = collector.byType('ops').slice(batchesAtStart).find(message => message.ops.some(op => op.op === 'damage-popups'));
+      expect(Array.from(batch!.damage!).slice(0,15)).toEqual([
+        0,100000,12,313,141, 1,100000,456,313,141, 2,100000,78,313,141,
+      ]);
+      expect(batch!.ops).toContainEqual({ op:'damage-popups', id:collector.lastOpen('MiniGameBattleUIWindow').rootId, start:0, count:3 });
+    } else expect(popups.map(op => op.item.name)).toEqual(['NormalHitNumberTips','CritHitNumberTips','GreenHpNumberTips']);
+    now += 1000/30;
+    while (await host.advanceBattle()) { /* Advance after both pooled leases came back. */ }
+    expect(published().at(-1)).toMatchObject({ pooled:true, ownerReturns:6 });
+    await vi.waitFor(() => expect(receipt.at(-1)?.frame).toBe(8));
+    port2.postMessage({ kind:'fault', key, reason:'simulated owner failure' });
+    await vi.waitFor(() => expect(collector.events().at(-1)).toMatchObject({ name:'direct-render-fallback', key }));
+    host.unbindDirectRender({...key, route:1});
+    expect(collector.byType('world-packet')).toEqual([]);
+    host.unbindDirectRender(key);
+    const fallback = collector.byType('world-packet').at(-1)!;
+    expect(fallback.battleEpoch).toBe(1);
+    const resumedState = decodeBattlePacket(fallback.packet, fallback.packetBytes);
+    expect(resumedState.fixedFrame).toBe(8);
+    expect(resumedState.effects?.some(effect => effect.instance === followup)).toBe(true);
+    expect(collector.events().filter(event => event.name === 'visual-history-reset')).toEqual([
+      { name:'visual-history-reset', battleEpoch:1, baseSequence:0 },
+    ]);
+    const fallbackVisuals = new BattleVisualJournal();
+    for (const packet of collector.byType('visual-packet')) fallbackVisuals.append(fallbackVisuals.readPacket(packet.rows,packet.visualSequence));
+    fallbackVisuals.associate(resumedState,fallback.visualSequence);
+    expect(takeBattleVisualHistory(resumedState)).toEqual(visual);
+    expect(collector.events().filter(event => event.name === 'start-battle')).toHaveLength(1);
+    const steps = collector.events().filter(event => event.name === 'rule-steps');
+    expect(steps.reduce((sum, row) => sum + row.completedAt.length, 0)).toBe(8);
+    const hud = collector.lastOpen('MiniGameBattleUIWindow').tree;
+    const changeSpeed = pathOf(hud, 'Main', 'Top', 'SpeedBtn').id;
+    const sourceRestart = new BattleSourcePoseDecoder();
+    await host.runBattleControl(812, 1, 'click', () => host.click(812, host.session, changeSpeed));
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({ timeScale:1, step:8 });
+    now += 100;
+    while (await host.advanceBattle()) { /* Continue the same battle after the direct receiver is detached. */ }
+    const resumed = collector.byType('world-packet').slice(1).map(message=>message.packetKind==='source-journal'
+      ? sourceRestart.decode(message.packet,message.packetBytes) : decodeBattlePacket(message.packet,message.packetBytes));
+    expect(resumed.at(-1)).toMatchObject({ fixedFrame:11, speedIndex:1 });
+
+    await host.present(813, host.session, { kind:'finish-stress' });
+    await host.present(814, host.session, { kind:'start-stress' });
+    const nextKey = { ...key, epoch:2, route:3 };
+    const next = new MessageChannel();
+    try {
+      const nextSink = new DirectBattleSink(nextKey, (message, transfer = []) => next.port2.postMessage(message, transfer),
+        () => performance.timeOrigin + performance.now(), draw => receipt.push(draw));
+      next.port2.onmessage = ({data}: MessageEvent<DirectToRender>) => nextSink.receive(data);
+      host.bindDirectRender(nextKey, next.port1, 90);
+      await vi.waitFor(() => expect(collector.events().at(-1)).toMatchObject({ name:'direct-render-ready', key:nextKey }));
+      host.unbindDirectRender(key);
+      await host.present(815, host.session, { kind:'presentation-ready' });
+      await finishIntro(collector, host);
+      now += 1000/30;
+      await host.advanceBattle();
+      await vi.waitFor(() => expect(receipt.at(-1)).toMatchObject({ key:nextKey, frame:2, submitId:92 }));
+      await host.present(816, host.session, { kind:'finish-stress' });
+    } finally { next.port1.close(); next.port2.close(); }
+  } finally { await host.dispose(); port1.close(); port2.close(); }
+}, 30000);
+
+test('compact stress snapshots match the live legacy Worker while reliable window and sound events keep their order', async () => {
+  async function run(compactWorldPackets: boolean) {
+    const collector = new Collector();
+    const postMessage = (message: UiHostMessage, transfer?: Transferable[]) => {
+      if (message.type === 'world-packet') {
+        expect(transfer).toEqual([message.packet]);
+        collector.post(structuredClone(message, { transfer: [message.packet] }));
+        expect(message.packet.byteLength).toBe(0);
+      } else collector.post(message);
+    };
+    const host = await makeHost(collector, { gameplay: true, compactWorldPackets, postMessage });
+    try {
+      await host.present(860, host.session, { kind: 'start-stress' });
+      await finishIntro(collector, host);
+      for (let i = 0; i < 300; i++) await host.present(900+i,host.session,{kind:'tick',ms:50});
+      const snapshots = collector.messages.flatMap((message) => message.type === 'world-packet' ? [decodeBattlePacket(message.packet)] :
+        message.type === 'event' && message.event.name === 'world' ? [message.event.state] : []);
+      expect(snapshots.at(-1)?.fixedFrame).toBe(900);
+      const packets = collector.byType('world-packet');
+      expect(packets.length).toBe(compactWorldPackets ? snapshots.length : 0);
+      expect(packets.every((packet,i) => packet.battleEpoch === 1 && (i === 0 || packet.eventSequence > packets[i-1]!.eventSequence))).toBe(true);
+      const orderedEvents = collector.messages.flatMap((message) => {
+        if (message.type === 'open' || message.type === 'close') return [`${message.type}:${message.window}`];
+        if (message.type === 'event' && message.event.name === 'audio-play') return [`sound:${message.event.frame}:${message.event.path}`];
+        return [];
+      });
+      const activeModels = new Set(snapshots.flatMap(snapshot => (snapshot.effects ?? []).map(model => model.path)));
+      const expectedEffects = ['minigame022_10000118_frost.prefab', 'minigame022_10000198_skill3_heal.prefab'];
+      for (const effect of expectedEffects) expect([...activeModels].some(model => model.endsWith(`/${effect}`)), effect).toBe(true);
+      return { snapshots, orderedEvents };
+    } finally { await host.dispose(); }
+  }
+  const compact = await run(true);
+  const legacy = await run(false);
+  expect(compact.orderedEvents).toEqual(legacy.orderedEvents);
+  // Lua tostring rounds legacy floats to 14 significant digits. Compact packets keep the original double.
+  function compare(actual: unknown, expected: unknown, path: string): void {
+    if (Object.is(actual, expected)) return;
+    if (typeof actual === 'number' && typeof expected === 'number' && (!Number.isInteger(actual) || !Number.isInteger(expected))) {
+      if (Math.abs(actual - expected) > Math.abs(expected) * 5e-14) throw new Error(`${path}: ${actual} differs from the legacy value ${expected}`);
+    } else if (actual && expected && typeof actual === 'object' && typeof expected === 'object') {
+      const value = actual as Record<string, unknown>;
+      const original = expected as Record<string, unknown>;
+      const keys = Object.keys(original);
+      if (Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) {
+        throw new Error(`${path}: compact and legacy fields differ`);
+      }
+      for (const key of keys) compare(value[key], original[key], `${path}.${key}`);
+    } else expect(actual, path).toEqual(expected);
+  }
+  compare(compact.snapshots, legacy.snapshots, 'world snapshots');
+}, 120000);
+
+test('indexed buff dispatcher reports both live battle paths only after execution', async () => {
+  const collector = new Collector();
+  const host = await makeHost(collector, { gameplay: true, buffDispatch: 'indexed', damageCommands: true });
+  try {
+    const uses = () => collector.events().flatMap(event => event.name === 'buff-dispatch-used' ? [event] : []);
+    expect(collector.byType('ready')[0]?.buffDispatch).toBe('indexed');
+    expect(uses()).toEqual([]);
+    await host.present(855, host.session, { kind: 'start-stress' });
+    await finishIntro(collector, host);
+    for (let i=0; i<10; i++) {
+      await host.present(856+i, host.session, { kind: 'tick', ms: 500 });
+      if (uses().length === 2 && i >= 3) break;
+    }
+    expect(uses().map(event => event.route).sort()).toEqual(['bullet','timed']);
+    expect(uses().every(event => event.frame > 0)).toBe(true);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('unit maintenance preserves the native expiry order, revival and summon tombstones', async () => {
+  async function run(leanUnitMaintenance: boolean, weakSummonStorage = false) {
+    const collector = new Collector();
+    const io = nodeIo(), create = io.createLuaEngine;
+    let lua!: LuaEngineLike;
+    io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+    const host = await makeHost(collector, { gameplay: true, leanUnitMaintenance, weakSummonStorage, compactWorldPackets: true,
+      damageCommands: true, linearCatapult: true, buffDispatch: 'indexed', io });
+    try {
+      await host.present(851, host.session, { kind: 'start-stress' });
+      await finishIntro(collector, host);
+      await lua.doString(`
+        local scene=MiniGameBattleScene
+        local caster
+        for _,unit in ipairs(scene.cardList) do if unit.id==MINI_GAME_SPECIAL_CARD.DINA then caster=unit; break end end
+        assert(caster,'stress loadout requires Dina')
+        local function summon()
+          return MiniGameBattleSceneMgr.AddUnit({id=78000301,position=caster.position,camp=BATTLE_CAMP_FLAG.LEFT,
+            state=BATTLE_STATE_ENUM.START,summonFromUnitUid=caster.uid,summonFromUnitId=caster.id,range=40})
+        end
+        local historical,held,older,revived,recent=summon(),summon(),summon(),summon(),summon()
+        older.fixtureName,revived.fixtureName,recent.fixtureName,historical.fixtureName,held.fixtureName='older','revived','recent','historical','held'
+        older.remainTime,revived.remainTime,recent.remainTime=1,1,3
+        revived:SetState(BATTLE_STATE_ENUM.DEAD)
+        revived.waitFrameDestroy=600
+        historical:SetStateToDead()
+        historical.waitFrameDestroy=0
+        held:SetStateToDead()
+        held.waitFrameDestroy=0
+        scene.cardSummonList={}
+        local function insert(unit)
+          if __WebAddSummonSlot then __WebAddSummonSlot(unit)
+          else table.insert(scene.cardSummonList,1,unit) end
+        end
+        for _,unit in ipairs({historical,held,older,revived,recent}) do insert(unit) end
+        UnitExpiryTrace,UnitExpiryRevive,UnitExpiryHeld={},revived,held
+        UnitExpiryHistoricalUid=historical.uid
+        local die=MiniGameBattleAction.DealDying
+        MiniGameBattleAction.DealDying=function(unit)
+          if unit.fixtureName then UnitExpiryTrace[#UnitExpiryTrace+1]=unit.fixtureName end
+          return die(unit)
+        end
+      `);
+      const states = [];
+      for (let frame = 1; frame <= 4; frame++) {
+        if (frame === 2) {
+          await lua.doString(`
+            UnitExpiryRevive:SetState(BATTLE_STATE_ENUM.STAND)
+            UnitExpiryHeld:Init()
+            UnitExpiryHeld.remainTime=1
+            UnitExpiryHeld:Update()
+            UnitExpiryHeld=nil
+          `);
+          await lua.doString("collectgarbage('collect'); collectgarbage('collect')");
+        }
+        await host.present(851 + frame, host.session, { kind: 'tick', ms: 17 });
+        states.push(JSON.parse(String(await lua.doString(`
+          local slots={}
+          local list=MiniGameBattleScene.cardSummonList
+          for i=1,#list do
+            if __WebResolveSummonSlot then
+              local unit,uid=__WebResolveSummonSlot(list,i,true)
+              slots[i]=unit and (unit.fixtureName or unit.uid) or uid==UnitExpiryHistoricalUid and 'historical' or false
+            else
+              local unit=list[i]
+              slots[i]=unit.fixtureName or unit.uid or false
+            end
+          end
+          return __JsonEncode({frame=MiniGameBattleControl.curFixedFrame,slots=slots,expired=UnitExpiryTrace})
+        `))));
+      }
+      expect(collector.events().some(event => event.name === 'unit-maintenance-used')).toBe(leanUnitMaintenance);
+      expect(collector.events().some(event => event.name === 'summon-storage-used')).toBe(weakSummonStorage);
+      const events = collector.events().filter(event => event.name.startsWith('audio-') || event.name === 'visual-history');
+      const damage = collector.byType('ops').flatMap(message => message.damage ? [Array.from(message.damage)] : []);
+      const world = collector.byType('world-packet').map(packet => createHash('sha256').update(new Uint8Array(packet.packet)).digest('hex'));
+      return { states, events, damage, world };
+    } finally { await host.dispose(); }
+  }
+  const reference = await run(false);
+  expect(reference.states.map(step => step.expired)).toEqual([['older'], ['older', 'held', 'revived'], ['older', 'held', 'revived', 'recent'],
+    ['older', 'held', 'revived', 'recent']]);
+  expect(reference.states.at(-1)?.slots.filter((entry: unknown) => typeof entry === 'string')).toEqual(['historical']);
+  expect(await run(true)).toEqual(reference);
+  expect(await run(true, true)).toEqual(reference);
+}, 30000);
+
+test.each([[false,false], [true,false], [true,true]])(
+  'a born-and-destroyed effect survives the compact snapshot boundary (serialized=%s, delta=%s)', async (serializedVisuals, trailHistoryDelta) => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, serializedVisuals, trailHistoryDelta, io });
+  const readHistory = () => {
+    if (!serializedVisuals) return collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
+    const decoder = new BattleTrailDeltaDecoder();
+    return collector.byType('visual-packet').flatMap(packet => {
+      const events = readBattleVisualEvents(packet.rows, decoder);
+      expect(events.at(-1)?.sequence).toBe(packet.visualSequence);
+      return events;
+    });
+  };
+  try {
+    await host.present(860, host.session, { kind: 'start-stress' });
+    await finishIntro(collector, host);
+    const instance = await lua.doString(`
+      local obj=ResourceManager.Instantiate('assets/art/effects/prefab/ui_prefab/minigame/minigame022/minigame022_10000118_skill3.prefab')
+      BattleResourceManager.AddGameObject(nil,obj,1,2,3,1,1,1)
+      EffectUtil.SetAutoDestroyCallback(obj,function() end)
+      ResourceManager.DestroyGameObject(obj)
+      return obj.instance
+    `);
+    const moving = await lua.doString(`
+      local obj=ResourceManager.Instantiate('assets/art/effects/prefab/ui_prefab/minigame/minigame022/minigame022_20010_skill1_bullet.prefab')
+      local ratio=MiniGameBattleScene.pixelsPerUnit
+      local bullet={model=obj,position={x=0,y=0,z=0},inited=true,
+        Update=function(self) self.position.x=self.position.x+ratio end,
+        UpdateDisplay=function(self) LuaUtil.SetLocalPos(obj,self.position.x/ratio,0,0) end}
+      table.insert(MiniGameBattleScene.allBullet,bullet)
+      return obj.instance
+    `);
+    const expiring = await lua.doString(`
+      DVisualCallbackCount=0
+      local effect=ResourceManager.Instantiate('assets/art/effects/prefab/ui_prefab/minigame/minigame022/minigame022_10000118_frost.prefab')
+      EffectUtil.SetAutoDestroyCallback(effect,function()
+        DVisualCallbackCount=DVisualCallbackCount+1
+        local followup=ResourceManager.Instantiate('assets/art/effects/prefab/ui_prefab/minigame/minigame022/minigame022_monster_appear.prefab')
+        DVisualCallbackInstance=followup.instance
+        EffectUtil.SetAutoDestroyCallback(followup,function() end)
+      end)
+      return effect.instance
+    `);
+    await host.present(861, host.session, { kind: 'tick', ms: 50 });
+    const history = readHistory();
+    if (serializedVisuals) expect(collector.byType('visual-packet').some(packet => packet.rows.includes('["trail-delta",'))).toBe(trailHistoryDelta);
+    const transient = history.filter(event => 'instance' in event && event.instance === instance);
+    expect(transient).toMatchObject([
+      { kind: 'effect-begin', frame: 0, model: { position: { x: 1, y: 2, z: 3 } } },
+      { kind: 'effect-end', frame: 0 },
+    ]);
+    expect(transient[1]!.sequence).toBe(transient[0]!.sequence + 1);
+    const trajectory = history.flatMap(event => event.kind === 'trail-frame' ?
+      event.models.filter(model => model.instance === moving).map(model => model.position.x) : []);
+    expect(trajectory).toEqual([1, 2, 3]);
+    const message = collector.byType('world-packet').at(-1)!;
+    expect(decodeBattlePacket(message.packet).effects?.some(effect => effect.instance === instance)).toBe(false);
+    expect(message.visualSequence).toBe(history.at(-1)?.sequence);
+    await host.present(862, host.session, { kind: 'tick', ms: 500 });
+    expect(await lua.doString('return DVisualCallbackCount')).toBe(1);
+    const callbackEffect = await lua.doString('return DVisualCallbackInstance');
+    const orderedEffects = readHistory();
+    const expiration = orderedEffects.find(event => event.kind === 'effect-end' && event.instance === expiring)!;
+    const followup = orderedEffects.find(event => event.kind === 'effect-begin' && event.instance === callbackEffect)!;
+    expect([expiration.frame, followup.frame]).toEqual([33, 33]);
+    expect(followup.sequence).toBe(expiration.sequence + 1);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('projected trail samples match original Lua through a parent transform, zero scale, and disappearance', async () => {
+  async function run(trailHistoryDelta: boolean) {
+    const collector = new Collector();
+    const io = nodeIo(), create = io.createLuaEngine;
+    let lua!: LuaEngineLike;
+    io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+    const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, serializedVisuals: true, trailHistoryDelta, io });
+    try {
+      await host.present(992, host.session, { kind: 'start-stress' });
+      await finishIntro(collector, host);
+      const [instance, signedZeroInstance] = JSON.parse(String(await lua.doString(`
+        TrailParent=ResourceManager.Instantiate('effects/test.parent.prefab')
+        LuaUtil.SetLocalPos(TrailParent,5,6,7)
+        LuaUtil.SetScale(TrailParent,-2,3,4)
+        TrailParent.transform.right={x=0,y=1,z=0}
+        TrailChild=ResourceManager.Instantiate('assets/art/effects/prefab/ui_prefab/minigame/minigame022/minigame022_monster_appear.prefab')
+        LuaUtil.SetLocalPos(TrailChild,1,2,3)
+        TrailChild.transform.parent=TrailParent.transform
+        SignedZeroTrail=ResourceManager.Instantiate(TrailChild.worldPath)
+        LuaUtil.SetLocalPos(SignedZeroTrail,-0.0,0,0)
+        EffectUtil.SetAutoDestroyCallback(SignedZeroTrail,function() end)
+        return __JsonEncode({TrailChild.instance,SignedZeroTrail.instance})
+      `))) as [number, number];
+      await host.present(993, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('LuaUtil.SetLocalPos(SignedZeroTrail,0.0,0,0)');
+      await host.present(994, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('LuaUtil.SetScale(TrailParent,0,3,4)');
+      await host.present(995, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('LuaUtil.SetScale(TrailParent,-2,3,4); LuaUtil.SetLocalPos(TrailParent,10,6,7)');
+      await host.present(996, host.session, { kind: 'tick', ms: 17 });
+      await lua.doString('ResourceManager.DestroyGameObject(TrailChild)');
+      await host.present(997, host.session, { kind: 'tick', ms: 17 });
+      expect(collector.byType('visual-packet').some(packet => packet.rows.includes('["trail-delta",'))).toBe(trailHistoryDelta);
+      const decoder = new BattleTrailDeltaDecoder();
+      const history = collector.byType('visual-packet').flatMap(packet => readBattleVisualEvents(packet.rows, decoder))
+        .map(event => event.kind !== 'trail-frame' ? event : {
+          ...event, models: event.models.map(model => ({
+            instance: model.instance, path: model.path, position: model.position, age: model.age,
+            sampleVisible: 'sampleVisible' in model ? model.sampleVisible : Boolean(model.scale.x && model.scale.y && model.scale.z),
+          })),
+        });
+      const samples = history.flatMap(event => event.kind === 'trail-frame'
+        ? event.models.filter(model => model.instance === instance).map(model => ({ frame:event.frame, ...model })) : []);
+      expect(samples.map(sample => [sample.frame, sample.position, sample.sampleVisible])).toEqual([
+        [1, { x:-1, y:4, z:19 }, true], [2, { x:-1, y:4, z:19 }, true],
+        [3, { x:-1, y:6, z:19 }, false], [4, { x:4, y:4, z:19 }, true],
+      ]);
+      const zeros = history.flatMap(event => event.kind === 'trail-frame'
+        ? event.models.filter(model => model.instance === signedZeroInstance).map(model => model.position.x) : []);
+      expect(zeros).toStrictEqual([-0, 0, 0, 0, 0]);
+      return history;
+    } finally { await host.dispose(); }
+  }
+  expect(await run(true)).toStrictEqual(await run(false));
+}, 15000);
+
+test('pool return messages transfer ownership and ignore stale sessions', async () => {
+  const collector = new Collector();
+  const host = await makeHost(collector, { gameplay: true, compactWorldPackets: true, worldPacketPool: true,
+    postMessage(message, transfer) {
+      if (message.type === 'world-packet') {
+        expect(transfer).toEqual([message.packet]);
+        collector.post(structuredClone(message, { transfer: [message.packet] }));
+      } else collector.post(message);
+    } });
+  try {
+    await host.present(868, host.session, { kind: 'start-stress' });
+    await finishIntro(collector, host);
+    await host.present(869, host.session, { kind: 'tick', ms: 50 });
+    const world = collector.byType('world-packet').at(-1)!;
+    expect(world.leaseId).toBeTypeOf('number');
+    expect(world.packetBytes).toBeLessThan(world.packet.byteLength);
+    expect(decodeBattlePacket(world.packet, world.packetBytes).fixedFrame).toBe(3);
+    expect(host.returnWorldPacket('previous-session', world.leaseId!, world.packet)).toBe(false);
+    const buffer = structuredClone(world.packet, { transfer: [world.packet] });
+    expect(host.returnWorldPacket(host.session, world.leaseId!, buffer)).toBe(true);
+    expect(host.returnWorldPacket(host.session, world.leaseId!, buffer)).toBe(false);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('opt-in rule telemetry reports completed steps before a world snapshot and authoritative clock boundaries', async () => {
+  const collector = new Collector();
+  const host = await makeHost(collector, { gameplay: true, ruleTelemetry: true });
+  const references = () => collector.events().filter(event => event.name === 'rule-reference');
+  const samples = () => collector.events().filter(event => event.name === 'rule-steps');
+  try {
+    await host.present(800, host.session, { kind: 'start-stress' });
+    expect(references()[0]).toMatchObject({ battleEpoch: 1, step: 0, ready: false, timeScale: 0, closed: false });
+    await finishIntro(collector, host);
+    expect(references().at(-1)).toMatchObject({ battleEpoch: 1, step: 0, ready: true, timeScale: 2, closed: false });
+    await host.present(801, host.session, { kind: 'tick', ms: 65, stepBudget: 2 });
+    expect(samples().at(-1)).toMatchObject({ battleEpoch: 1, firstStep: 1, completedAt: [expect.any(Number), expect.any(Number)] });
+    expect(collector.events().some(event => event.name === 'world')).toBe(false);
+    await host.present(802, host.session, { kind: 'tick', ms: 0, stepBudget: 2, resume: true });
+    const world = collector.events().filter(event => event.name === 'world').at(-1);
+    expect(world).toMatchObject({ battleEpoch: 1, state: { fixedFrame: 3 }, stateAt: samples().at(-1)?.completedAt.at(-1), eventSequence: expect.any(Number) });
+
+    const hud = collector.lastOpen('MiniGameBattleUIWindow').tree;
+    await host.click(803, host.session, pathOf(hud, 'Main', 'Top', 'PauseBtn').id);
+    const pause = collector.lastOpen('MiniGameBattlePauseWindow').tree;
+    const paused = references().at(-1);
+    expect(paused).toMatchObject({ battleEpoch: 1, step: 3, ready: true, timeScale: 0 });
+    await host.present(804, host.session, { kind: 'tick', ms: 200, stepBudget: 2 });
+    expect(samples().at(-1)).toMatchObject({ firstStep: 3 });
+    await host.click(805, host.session, pathOf(pause, 'Main', 'TouchScreenBtn').id);
+    expect(references().at(-1)).toMatchObject({ battleEpoch: 1, step: 3, ready: true, timeScale: 2 });
+    expect(references().at(-1)!.at).toBeGreaterThanOrEqual(paused!.at);
+
+    await host.present(806, host.session, { kind: 'finish-stress' });
+    expect(references().at(-1)).toMatchObject({ battleEpoch: 1, step: 3, timeScale: 0, closed: true });
+    await host.present(807, host.session, { kind: 'start-stress' });
+    expect(references().at(-1)).toMatchObject({ battleEpoch: 2, step: 0, ready: false, closed: false });
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('the Worker can advance the original rules across delayed window feedback and discard stale controls', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, monotonicNow: () => now });
+  const world = () => collector.events().filter(event => event.name === 'world').at(-1)?.state;
+  const advance = async () => {
+    while (await host.advanceBattle()) { /* Each continuation runs as a separate Worker task in the player. */ }
+  };
+  try {
+    await host.present(820, host.session, { kind: 'start-stress' });
+    await host.present(821, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    now = 100;
+    expect(await host.advanceBattle()).toBe(true);
+    const hud = collector.lastOpen('MiniGameBattleUIWindow').tree;
+    const pauseComponent = pathOf(hud, 'Main', 'Top', 'PauseBtn').id;
+    await host.runBattleControl(822, 1, 'click', () => host.click(822, host.session, pauseComponent));
+    await advance();
+    expect(world()).toMatchObject({ fixedFrame: 2, paused: true });
+    const pause = collector.lastOpen('MiniGameBattlePauseWindow').tree;
+    now = 350;
+    await advance();
+    now = 500;
+    // Intentionally leave the host's close message unmounted in this test.
+    await host.runBattleControl(823, 1, 'click', () => host.click(823, host.session, pathOf(pause, 'Main', 'TouchScreenBtn').id));
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({ battleEpoch: 1, inputSequence: 823, step: 2, timeScale: 2, applied: true });
+    now = 510;
+    await advance();
+    expect(world()).toMatchObject({ fixedFrame: 4, paused: false });
+
+    await host.present(824, host.session, { kind: 'finish-stress' });
+    await host.present(825, host.session, { kind: 'start-stress' });
+    let staleInvoked = false;
+    await host.runBattleControl(826, 1, 'click', async () => { staleInvoked = true; });
+    expect(staleInvoked).toBe(false);
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({ battleEpoch: 1, inputSequence: 826, applied: false });
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('publishes two steps at a time after 2x stalls and drains each native step once', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 2, ruleTelemetry: true,
+    monotonicNow: () => now });
+  try {
+    await host.present(830, host.session, { kind: 'start-stress' });
+    await host.present(831, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    now = 200;
+    let calls = 0;
+    while (await host.advanceBattle()) {
+      if (++calls > 7) throw new Error('Two-step batches failed to clear a finite debt');
+    }
+    const worlds = collector.events().filter(event => event.name === 'world');
+    expect(worlds.map(event => event.state.fixedFrame)).toEqual([2, 4, 6, 8, 10, 12]);
+    expect(worlds.every(event => event.publishSteps === 2 && Number.isFinite(event.publishedAt))).toBe(true);
+    const batches = collector.events().filter(event => event.name === 'rule-steps');
+    expect(batches.map(event => [event.firstStep, event.completedAt.length])).toEqual([[1,2],[3,2],[5,2],[7,2],[9,2],[11,2]]);
+    expect(collector.events().filter(event => event.name === 'world' || event.name === 'rule-steps')
+      .map(event => event.name)).toEqual(Array.from({ length: 6 }, () => ['rule-steps','world']).flat());
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('two-step compact publications preserve pause debt and native effect callback order', async () => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let now = 0;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 2, compactWorldPackets: true,
+    ruleTelemetry: true, io, monotonicNow: () => now });
+  function world(): RuleState {
+    const message = collector.byType('world-packet').at(-1)!;
+    expect(message.publishSteps).toBe(2);
+    expect(message.publishedAt).toBeTypeOf('number');
+    return decodeBattlePacket(message.packet);
+  }
+  try {
+    await host.present(870, host.session, { kind: 'start-stress' });
+    await host.present(871, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    const original = await lua.doString(`
+      PublishCallbackCount=0
+      local base='assets/art/effects/prefab/ui_prefab/minigame/minigame022/'
+      local frost=ResourceManager.Instantiate(base..'minigame022_10000118_frost.prefab')
+      EffectUtil.SetAutoDestroyCallback(frost,function()
+        PublishCallbackCount=PublishCallbackCount+1
+        local next=ResourceManager.Instantiate(base..'minigame022_monster_appear.prefab')
+        PublishCallbackFollowup=next.instance
+        EffectUtil.SetAutoDestroyCallback(next,function() end)
+      end)
+      return frost.instance
+    `);
+    now = 100;
+    expect(await host.advanceBattle()).toBe(true);
+    expect(world()).toMatchObject({ fixedFrame: 2, paused: false });
+    const hud = collector.lastOpen('MiniGameBattleUIWindow').tree;
+    await host.click(872, host.session, pathOf(hud, 'Main', 'Top', 'PauseBtn').id);
+    now = 350;
+    expect(await host.advanceBattle()).toBe(false);
+    expect(world()).toMatchObject({ fixedFrame: 2, paused: true });
+    const pause = collector.lastOpen('MiniGameBattlePauseWindow').tree;
+    now = 500;
+    await host.click(873, host.session, pathOf(pause, 'Main', 'TouchScreenBtn').id);
+    now = 1000;
+    let calls = 0;
+    while (await host.advanceBattle()) {
+      if (++calls > 20) throw new Error('Two-step batches failed to clear resumed debt');
+    }
+    expect(world()).toMatchObject({ fixedFrame: 36, paused: false });
+    expect(await lua.doString('return PublishCallbackCount')).toBe(1);
+    const followupId = await lua.doString('return PublishCallbackFollowup');
+    const history = collector.events().filter(event => event.name === 'visual-history').flatMap(event => event.events);
+    const expired = history.find(event => event.kind === 'effect-end' && event.instance === original)!;
+    const followup = history.find(event => event.kind === 'effect-begin' && event.instance === followupId)!;
+    expect([expired.frame, followup.frame]).toEqual([30, 30]);
+    expect(followup.sequence).toBe(expired.sequence + 1);
+    const completion = collector.events().filter(event => event.name === 'rule-steps');
+    expect(completion.flatMap(batch => batch.completedAt).length).toBe(36);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('an intermediate pose uses native motion and animation time without running display or expiry twice', async () => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let now = 0;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 2, publishMode: 'pose',
+    compactWorldPackets: true, io, monotonicNow: () => now });
+  const read = () => {
+    const packet = collector.byType('world-packet').at(-1)!;
+    return { ...packet, state: decodeBattlePacket(packet.packet) };
+  };
+  try {
+    await host.present(880, host.session, { kind: 'start-stress' });
+    await host.present(881, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    const physical = JSON.parse(String(await lua.doString(`
+      PoseDisplayCalls,PoseTimerCalls,PoseExpiryCalls=0,0,0
+      local display=MiniGameBattleSceneMgr.UpdateDisplay
+      MiniGameBattleSceneMgr.UpdateDisplay=function() PoseDisplayCalls=PoseDisplayCalls+1; return display() end
+      local timers=__UiAdvanceTimers
+      __UiAdvanceTimers=function(...) PoseTimerCalls=PoseTimerCalls+1; return timers(...) end
+      local catalog='assets/art/effects/prefab/ui_prefab/minigame/minigame022/'
+      local actor=MiniGameBattleScene.allUnit[1]
+      LuaUtil.PlayAnimator(actor.model,'stand')
+      actor.model.animationTime=1
+      local model=ResourceManager.Instantiate(catalog..'minigame022_20010_skill1_bullet.prefab')
+      local ratio=MiniGameBattleScene.pixelsPerUnit
+      local bullet={model=model,position={x=0,y=0,z=0},inited=true,
+        Update=function(self) self.position.x=self.position.x+ratio end,
+        UpdateDisplay=function(self) LuaUtil.SetLocalPos(model,self.position.x/ratio,0,0) end}
+      table.insert(MiniGameBattleScene.allBullet,bullet)
+      local attached=ResourceManager.Instantiate(catalog..'minigame022_10000118_frost.prefab')
+      attached.transform.parent=model.transform
+      LuaUtil.SetLocalPos(attached,1,2,0)
+      EffectUtil.SetAutoDestroyCallback(attached,function() PoseExpiryCalls=PoseExpiryCalls+1 end)
+      attached.endFrame=2
+      return __JsonEncode({actor=actor.uid,bullet=model.instance,effect=attached.instance})
+    `)));
+    now = 200 / 3;
+    expect(await host.advanceBattle()).toBe(true);
+    const pose = read();
+    expect(pose).toMatchObject({ publishSteps: 2, publishMode: 'pose', publicationKind: 'pose', state: { fixedFrame: 2 } });
+    expect(pose.state.bullets?.find(model => model.instance === physical.bullet)?.position.x).toBe(2);
+    expect(pose.state.effects?.find(model => model.instance === physical.effect)?.position).toEqual({ x: 3, y: 2, z: 0 });
+    expect(pose.state.units.find(unit => unit.uid === physical.actor)?.model).toMatchObject({ clip: 'stand' });
+    expect(pose.state.units.find(unit => unit.uid === physical.actor)?.model?.time).toBeCloseTo(1 + 2 / 30);
+    expect(await lua.doString('return PoseDisplayCalls..":"..PoseTimerCalls..":"..PoseExpiryCalls')).toBe('0:1:0');
+    expect(await host.advanceBattle()).toBe(false);
+    const full = read();
+    expect(full).toMatchObject({ publishSteps: 2, publishMode: 'pose', publicationKind: 'full', state: { fixedFrame: 4 } });
+    expect(full.state.bullets?.find(model => model.instance === physical.bullet)?.position.x).toBe(4);
+    expect(full.state.effects?.some(model => model.instance === physical.effect)).toBe(false);
+    expect(await lua.doString('return PoseDisplayCalls..":"..PoseTimerCalls..":"..PoseExpiryCalls')).toBe('1:1:1');
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('300-tier intermediate poses keep all full boundaries and original UI/audio stable', async () => {
+  type Phase = 'fixed' | 'display' | 'ui-timers';
+  async function run(publishSteps: 2 | 4, publishMode: 'full' | 'pose' | 'step-pose', sourcePosePackets = false) {
+    const collector = new Collector();
+    const io = nodeIo(), create = io.createLuaEngine;
+    let now = 0;
+    let lua!: LuaEngineLike;
+    io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+    const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps, publishMode, sourcePosePackets,
+      compactWorldPackets: true, ruleTelemetry: true, io, monotonicNow: () => now });
+    const decoder = new BattleStepPoseDecoder();
+    const source = new BattleSourcePoseDecoder();
+    const decode = (message: ReturnType<typeof collector.byType<'world-packet'>>[number]) =>
+      message.packetKind === 'step-pose' ? decoder.decode(message.packet, message.packetBytes) :
+        message.packetKind === 'source-journal' ? source.decode(message.packet, message.packetBytes) :
+          decodeBattlePacket(message.packet, message.packetBytes);
+    const byPhase = Object.fromEntries((['fixed', 'display', 'ui-timers'] as const).map(phase =>
+      [phase, { calls: 0, ms: 0, start: 0 }])) as Record<Phase, { calls: number; ms: number; start: number }>;
+    const drain = async () => {
+      let calls = 0;
+      while (await host.advanceBattle()) {
+        if (++calls > 600) throw new Error('Worker failed to drain bounded combat debt');
+      }
+    };
+    try {
+      await host.present(885, host.session, { kind: 'start-stress' });
+      await host.present(886, host.session, { kind: 'presentation-ready' });
+      await finishIntro(collector, host);
+      now = 9000;
+      await drain();
+      for (const packet of collector.byType('world-packet')) if (packet.packetKind) decode(packet);
+      const dense = decodeBattlePacket(collector.byType('world-packet').at(-1)!.packet);
+      expect(dense.fixedFrame).toBe(540);
+      const live = dense.units.filter(unit => unit.camp === 2 && unit.stateName !== 'DEAD').length;
+      expect(live).toBeGreaterThanOrEqual(295);
+      collector.messages.length = 0;
+      if (sourcePosePackets) await lua.doString('return __WebSourcePoseCounters(true)');
+      lua.global.set('__PhaseMark', (name: Phase, begin: boolean) => {
+        const phase = byPhase[name];
+        if (begin) phase.start = performance.now();
+        else { phase.calls++; phase.ms += performance.now() - phase.start; }
+      });
+      await lua.doString(`
+        local function probe(original,phase)
+          return function(...)
+            __PhaseMark(phase,true)
+            original(...)
+            __PhaseMark(phase,false)
+          end
+        end
+        MiniGameBattleSceneMgr.UpdateProcess=probe(MiniGameBattleSceneMgr.UpdateProcess,'fixed')
+        MiniGameBattleSceneMgr.UpdateDisplay=probe(MiniGameBattleSceneMgr.UpdateDisplay,'display')
+        __UiAdvanceTimers=probe(__UiAdvanceTimers,'ui-timers')
+      `);
+      now = 10000;
+      const start = performance.now();
+      await drain();
+      const totalMs = performance.now() - start;
+      const packets = collector.byType('world-packet');
+      const fullPackets = packets.filter(packet => packet.publicationKind === 'full');
+      const full = fullPackets.map(packet => createHash('sha256').update(new Uint8Array(packet.packet)).digest('hex'));
+      const fullVisible = fullPackets.flatMap(packet => decode(packet).effects?.map(effect => effect.instance!) ?? []);
+      const decodeCosts: number[] = [];
+      const poses = new Map(packets.filter(packet => packet.publicationKind === 'pose').map(packet => {
+        const began = performance.now();
+        const state = decode(packet);
+        decodeCosts.push(performance.now() - began);
+        return [state.fixedFrame, state] as const;
+      }));
+      const ordered = collector.messages.flatMap<UiEvent | UiOp[]>(message => {
+        if (message.type === 'ops') return [message.ops];
+        if (message.type === 'event' && message.event.name !== 'visual-history' && !message.event.name.startsWith('rule-'))
+          return [message.event];
+        return [];
+      });
+      const visual = collector.events().flatMap(event => event.name === 'visual-history' ? event.events : []);
+      expect(decodeBattlePacket(packets.at(-1)!.packet).fixedFrame).toBe(600);
+      const metrics = Object.fromEntries(Object.entries(byPhase).map(([name, row]) => [name, { calls: row.calls, ms: row.ms }]));
+      const journalRows = sourcePosePackets ? JSON.parse(String(await lua.doString('return __WebSourcePoseCounters(false)'))) : null;
+      const profile = { publishSteps, publishMode, sourcePosePackets, frames: [540, 600], live, totalMs, metrics,
+        fullPublications: full.length, posePublications: poses.size,
+        poseWireBytes: packets.filter(packet => packet.publicationKind === 'pose').map(packet => packet.packetBytes ?? packet.packet.byteLength),
+        stepPoseCost: packets.flatMap(packet => packet.stepPoseCost ? [packet.stepPoseCost] : []), decodeCosts };
+      return { full, fullVisible, poses, ordered, visual, metrics, profile, journalRows };
+    } finally { await host.dispose(); }
+  }
+  const journal = await run(4, 'step-pose', true);
+  const baseline = await run(4, 'full');
+  const candidate = await run(2, 'pose');
+  const pairJournal = await run(2, 'pose', true);
+  expect(pairJournal.journalRows.frames).toBe(15);
+  expect(pairJournal.full).toEqual(candidate.full);
+  expect(pairJournal.ordered).toEqual(candidate.ordered);
+  expect(pairJournal.visual).toEqual(candidate.visual);
+  expect(pairJournal.poses).toEqual(candidate.poses);
+  expect(candidate.full).toEqual(baseline.full);
+  expect(candidate.ordered).toEqual(baseline.ordered);
+  expect(candidate.visual).toEqual(baseline.visual);
+  expect(candidate.poses.size).toBe(15);
+  expect(candidate.metrics['display']?.calls).toBe(baseline.metrics['display']?.calls);
+  expect(candidate.metrics['ui-timers']?.calls).toBe(baseline.metrics['ui-timers']?.calls);
+  expect(candidate.metrics['fixed']?.calls).toBe(60);
+  const step = await run(4, 'step-pose');
+  expect(step.full).toEqual(baseline.full);
+  expect(step.ordered).toEqual(baseline.ordered);
+  expect(step.visual).toEqual(baseline.visual);
+  expect(step.poses.size).toBe(45);
+  expect([...step.poses.keys()]).toEqual(Array.from({ length: 60 }, (_, index) => 541 + index).filter(frame => frame % 4 !== 0));
+  for (const [frame, state] of candidate.poses) expect(step.poses.get(frame)).toEqual(state);
+  expect(step.metrics['display']?.calls).toBe(baseline.metrics['display']?.calls);
+  expect(step.metrics['ui-timers']?.calls).toBe(baseline.metrics['ui-timers']?.calls);
+  expect(step.metrics['fixed']?.calls).toBe(60);
+  expect(journal.full).toEqual(step.full);
+  expect(journal.ordered).toEqual(step.ordered);
+  expect(journal.visual).toEqual(step.visual);
+  expect([...journal.poses.keys()]).toEqual([...step.poses.keys()]);
+  for (const [frame, expected] of step.poses) expect(journal.poses.get(frame), `source pose frame ${frame}`).toEqual(expected);
+  expect(journal.journalRows.frames).toBe(45);
+  const journalOutput = process.env['STARFALL_SOURCE_POSE_EVIDENCE'];
+  if (journalOutput) {
+    const visible = (run: { fullVisible: number[]; poses: Map<number, RuleState> }) => new Set([...run.fullVisible,
+      ...[...run.poses.values()].flatMap(state => state.effects?.map(effect => effect.instance!) ?? [])]);
+    const two = visible(candidate), four = visible(baseline), one = visible(journal);
+    const begins = new Map<number, { frame: number; path: string | undefined }>();
+    const ended: { instance: number; born: number; ended: number; path: string | undefined; one: boolean; two: boolean; four: boolean; trail: boolean }[] = [];
+    const trail = new Set(journal.visual.flatMap(event => event.kind === 'trail-frame' ? event.models.map(effect => effect.instance!) : []));
+    for (const event of journal.visual) {
+      if (event.kind === 'effect-begin') begins.set(event.instance, { frame: event.frame, path: event.model?.path });
+      if (event.kind === 'effect-end') {
+        const begin = begins.get(event.instance);
+        if (begin && (!two.has(event.instance) || !four.has(event.instance))) ended.push({
+          instance: event.instance, born: begin.frame, ended: event.frame, path: begin.path ?? event.model?.path,
+          one: one.has(event.instance), two: two.has(event.instance), four: four.has(event.instance), trail: trail.has(event.instance),
+        });
+      }
+    }
+    writeFileSync(journalOutput, JSON.stringify({
+      reference: 'SPP1', candidate: 'SJP1', comparedFixedFrames: journal.profile.frames, liveMonsters: journal.profile.live,
+      fullPublications: journal.full.length, exactPosePublications: journal.poses.size,
+      uiAndAudioRecords: journal.ordered.length, visualHistoryEvents: journal.visual.length, rawJournalRows: journal.journalRows,
+      shortLived: { sameStep: ended.filter(effect => effect.born === effect.ended), differentSteps: ended.filter(effect => effect.born !== effect.ended) },
+      twoStepJournal: { captured: pairJournal.journalRows.frames, fullPublications: pairJournal.full.length,
+        uiAndAudioRecords: pairJournal.ordered.length, visualHistoryEvents: pairJournal.visual.length },
+      profiles: [step.profile, journal.profile, candidate.profile, pairJournal.profile],
+    }, null, 2));
+  }
+  const profileOutput = process.env['STARFALL_PUBLISH_PROFILE_OUTPUT'];
+  if (profileOutput) {
+    const twoFull = await run(2, 'full');
+    writeFileSync(profileOutput, JSON.stringify({ kind: 'cpu-only original Lua/host phase probes',
+      samples: [baseline.profile, candidate.profile, step.profile, twoFull.profile] }, null, 2));
+  }
+}, 120000);
+
+test('source poses normalize the original Lua clock across exact ties', () => {
+  expect(normalizeSourcePoseClock(1 + 1 / 16384)).toBe(1.0000610351562);
+  expect(normalizeSourcePoseClock(-1 - 1 / 16384)).toBe(-1.0000610351562);
+  expect(normalizeSourcePoseClock(1 + 3 / 16384)).toBe(1.0001831054688);
+  expect(normalizeSourcePoseClock(-0)).toBe(0);
+});
+
+test('the enabled Annisi center snapshot runs in the original opening stress step', async () => {
+  let now = 0;
+  const collector = new Collector();
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 4, publishMode: 'step-pose',
+    sourcePosePackets: true, sourceFullPackets: true, compactWorldPackets: true, serializedVisuals: true,
+    trailHistoryDelta: true, annisiCenterSnapshot: true, leanUnitMaintenance: true, linearCatapult: true,
+    buffDispatch: 'indexed', monotonicNow: () => now });
+  try {
+    await host.present(887, host.session, { kind: 'start-stress' });
+    await host.present(888, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    now = 1000 / 30;
+    while (await host.advanceBattle()) { /* Drain the bounded original slice. */ }
+    const witnesses = collector.events().filter(event => event.name === 'annisi-center-snapshot-used');
+    expect(witnesses).toHaveLength(1);
+    expect(witnesses[0]!.centers).toBeGreaterThan(0);
+  } finally { await host.dispose(); }
+});
+
+test('two-step source poses publish a journal only at the intermediate boundary', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishSteps: 2,
+    publishMode: 'pose', sourcePosePackets: true, compactWorldPackets: true, ruleTelemetry: true, monotonicNow: () => now });
+  try {
+    await host.present(887, host.session, { kind: 'start-stress' });
+    await host.present(888, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    collector.messages.length = 0;
+    now = 200 / 3;
+    expect(await host.advanceBattle()).toBe(true);
+    expect(await host.advanceBattle()).toBe(false);
+    const packets = collector.byType('world-packet');
+    expect(packets.map(p => [p.publicationKind, p.packetKind])).toEqual([['pose', 'source-journal'], ['full', undefined]]);
+    const [pose, full] = packets;
+    expect(new BattleSourcePoseDecoder().decode(pose!.packet, pose!.packetBytes).fixedFrame).toBe(2);
+    expect(decodeBattlePacket(full!.packet, full!.packetBytes).fixedFrame).toBe(4);
+  } finally { await host.dispose(); }
+});
+
+test.each([
+  ['reference', false, false, false], ['oracle', false, false, false], ['wire', false, false, false], ['full-wire', false, false, false],
+  ['reference', true, false, false], ['full-wire', true, false, false], ['full-wire', true, true, false], ['full-wire', true, true, true],
+] as const)('one-step poses preserve attached trails and full boundaries (%s, delta=%s, lean=%s, weak=%s)', async (mode, trailHistoryDelta, leanUnitMaintenance, weakSummonStorage) => {
+  const collector = new Collector();
+  const io = nodeIo(), create = io.createLuaEngine;
+  let now = 0;
+  let lua!: LuaEngineLike;
+  io.createLuaEngine = async (vendor, wasm) => lua = await create(vendor, wasm);
+  const sourcePosePackets = mode === 'wire' || mode === 'full-wire';
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishMode: 'step-pose',
+    sourcePoseJournal: mode === 'oracle', sourcePosePackets, sourceFullPackets: mode === 'full-wire',
+    compactWorldPackets: true, serializedVisuals: true, trailHistoryDelta, linearCatapult: true, buffDispatch: 'indexed', damageCommands: true,
+    ruleTelemetry: true, leanUnitMaintenance, weakSummonStorage, io, monotonicNow: () => now });
+  const decoder = sourcePosePackets ? new BattleSourcePoseDecoder() : new BattleStepPoseDecoder();
+  try {
+    await host.present(887, host.session, { kind: 'start-stress' });
+    await host.present(888, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+    if (mode === 'full-wire') {
+      expect(await host.advanceBattle()).toBe(false);
+      const initial = collector.byType('world-packet').at(-1)!;
+      expect(initial.packetKind).toBeUndefined();
+      expect(decodeBattlePacket(initial.packet, initial.packetBytes).fixedFrame).toBe(0);
+    }
+    const instances = JSON.parse(String(await lua.doString(`
+      local catalog='assets/art/effects/prefab/ui_prefab/minigame/minigame022/'
+      local projectile=ResourceManager.Instantiate(catalog..'minigame022_20010_skill1_bullet.prefab')
+      local trail=ResourceManager.Instantiate(catalog..'minigame022_10000118_frost.prefab')
+      trail.transform.parent=projectile.transform
+      LuaUtil.SetLocalPos(trail,1,2,0)
+      local ratio=MiniGameBattleScene.pixelsPerUnit
+      local actor
+      for _,unit in ipairs(MiniGameBattleScene.allUnit) do
+        if unit.id and unit.model and unit.model.animator then actor=unit; break end
+      end
+      assert(actor,'fixture requires a native animated unit')
+      actor:SetFreeze(true)
+      local short
+      local bullet={model=projectile,position={x=0,y=0,z=0},inited=true,
+        Update=function(self)
+          local frame=MiniGameBattleControl.curFixedFrame
+          self.position.x=self.position.x+ratio
+          if frame==2 then
+            self.position.y=self.position.y+ratio
+            actor:SetFreeze(false)
+          end
+          if frame==3 then
+            self.position.z=ratio/16
+            short=ResourceManager.Instantiate(catalog..'minigame022_10000118_frost.prefab')
+            short.transform.parent=projectile.transform
+            ResourceManager.DestroyGameObject(short)
+          end
+          if __WebPoseBullet then __WebPoseBullet(self) end
+        end,
+        UpdateDisplay=function(self) LuaUtil.SetLocalPos(projectile,self.position.x/ratio+0.25,self.position.y/ratio,self.position.z/ratio) end}
+      local newBullet=MiniGameBattleBullet.NewBullet
+      MiniGameBattleBullet.NewBullet=function() bullet.uid=MiniGameBattleScene.unitGlobalIndex; return bullet end
+      MiniGameBattleSceneMgr.AddBullet()
+      MiniGameBattleBullet.NewBullet=function()
+        return {uid=MiniGameBattleScene.unitGlobalIndex,
+          Update=function(self)
+            if MiniGameBattleControl.curFixedFrame==2 then MiniGameBattleSceneMgr.RemoveBullet(self) end
+          end,
+          UpdateDisplay=function() end}
+      end
+      MiniGameBattleSceneMgr.AddBullet()
+      MiniGameBattleBullet.NewBullet=newBullet
+      return __JsonEncode({projectile=projectile.instance,trail=trail.instance,actor=actor.uid})
+    `)));
+    let receivedVisual = collector.byType('visual-packet').at(-1)?.visualSequence ?? 0;
+    const trailDecoder = new BattleTrailDeltaDecoder();
+    for (const packet of collector.byType('visual-packet')) readBattleVisualEvents(packet.rows, trailDecoder);
+    collector.messages.length = 0;
+    now = 200 / 3;
+    expect(await host.advanceBattle()).toBe(true);
+    expect(collector.byType('world-packet').map(packet => packet.packetKind)).toEqual(Array(2).fill(sourcePosePackets ? 'source-journal' : 'step-pose'));
+    expect(await host.advanceBattle()).toBe(false);
+    const packets = collector.byType('world-packet');
+    expect(packets.at(-1)?.packetKind).toBe(mode === 'full-wire' ? 'source-journal' : undefined);
+    const worlds = packets.map(packet => packet.packetKind ? decoder.decode(packet.packet, packet.packetBytes) :
+      decodeBattlePacket(packet.packet, packet.packetBytes));
+    expect(worlds.map(world => world.fixedFrame)).toEqual([1, 2, 3, 4]);
+    expect(worlds.map(world => world.bullets?.find(model => model.instance === instances.projectile)?.position))
+      .toEqual([{ x: 1, y: 0, z: 0 }, { x: 2, y: 1, z: 0 }, { x: 3, y: 1, z: 1 / 16 }, { x: 4.25, y: 1, z: 1 / 16 }]);
+    expect(worlds.map(world => world.effects?.find(model => model.instance === instances.trail)?.position))
+      .toEqual([{ x: 2, y: 2, z: 0 }, { x: 3, y: 3, z: 0 }, { x: 4, y: 3, z: 1 / 16 }, { x: 5.25, y: 3, z: 1 / 16 }]);
+    const actor = worlds.map(world => world.units.find(unit => unit.uid === instances.actor)?.model);
+    expect(actor[0]?.clip).toBeDefined();
+    expect(actor[0]!.time).toBe(actor[1]!.time);
+    expect(actor[2]!.time).toBeGreaterThan(actor[1]!.time);
+    const visual = collector.messages.flatMap(message => {
+      if (message.type === 'visual-packet') {
+        const events = readBattleVisualEvents(message.rows, trailDecoder);
+        expect(events[0]?.sequence).toBe(receivedVisual + 1);
+        expect(events.at(-1)?.sequence).toBe(message.visualSequence);
+        receivedVisual = message.visualSequence;
+        return events;
+      }
+      if (message.type === 'world-packet') expect(message.visualSequence).toBe(receivedVisual);
+      return [];
+    });
+    const short = visual.filter(event => event.frame === 3 && event.kind === 'effect-begin').at(-1);
+    if (short?.kind !== 'effect-begin') throw new Error('The fixture did not emit its transient effect');
+    expect(visual.some(event => event.frame === 3 && event.kind === 'effect-end' && event.instance === short.instance &&
+      event.sequence > short.sequence)).toBe(true);
+    expect(worlds[2]?.effects?.some(model => model.instance === short.instance)).toBe(false);
+    expect(packets.map(packet => packet.publicationKind)).toEqual(['pose', 'pose', 'pose', 'full']);
+    expect(packets.slice(0, 3).map(packet => packet.stepPoseCost?.bytes))
+      .toEqual(packets.slice(0, 3).map(packet => packet.packetBytes ?? packet.packet.byteLength));
+    expect(packets.every(packet => Number.isFinite(packet.stateAt))).toBe(true);
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('full display journal resumes across standalone snapshots and resets on reentry', async () => {
+  const collector = new Collector();
+  let now = 0;
+  const host = await makeHost(collector, { gameplay: true, workerBattleClock: true, publishMode: 'pose', publishSteps: 2,
+    sourcePosePackets: true, sourceFullPackets: true, compactWorldPackets: true, ruleTelemetry: true,
+    monotonicNow: () => now });
+  let decoder = new BattleSourcePoseDecoder();
+  const advance = async () => {
+    collector.messages.length = 0;
+    while (await host.advanceBattle()) { /* Drain each continuation at the same monotonic boundary. */ }
+    return collector.byType('world-packet').map(message => ({ message, state: message.packetKind === 'source-journal' ?
+      decoder.decode(message.packet, message.packetBytes) : decodeBattlePacket(message.packet, message.packetBytes) }));
+  };
+  const start = async (request: number) => {
+    await host.present(request, host.session, { kind: 'start-stress' });
+    await host.present(request + 1, host.session, { kind: 'presentation-ready' });
+    await finishIntro(collector, host);
+  };
+  const full = (rows: Awaited<ReturnType<typeof advance>>) => rows.filter(row => row.message.publicationKind === 'full').at(-1)!;
+  try {
+    await start(9200);
+    const pauseButton = pathOf(collector.lastOpen('MiniGameBattleUIWindow').tree, 'Main', 'Top', 'PauseBtn');
+    expect(full(await advance()).message.packetKind).toBeUndefined();
+    now = 200 / 3;
+    const active = full(await advance());
+    expect(active.message.packetKind).toBe('source-journal');
+    expect(active.state).toMatchObject({ fixedFrame: 4, paused: false });
+    const repeated = full(await advance());
+    expect(repeated.message.packetKind).toBeUndefined();
+    expect(repeated.state).toStrictEqual(active.state);
+
+    await host.runBattleControl(9202, 1, 'click', () => host.click(9202, host.session, pauseButton.id));
+    const resumeButton = pathOf(collector.lastOpen('MiniGameBattlePauseWindow').tree, 'Main', 'TouchScreenBtn');
+    now = 100;
+    const paused = full(await advance());
+    expect(paused.message.packetKind).toBeUndefined();
+    expect(paused.state).toMatchObject({ fixedFrame: 4, paused: true });
+    await host.runBattleControl(9203, 1, 'click', () => host.click(9203, host.session, resumeButton.id));
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({
+      battleEpoch: 1, inputSequence: 9203, timeScale: 2, applied: true,
+    });
+    now += 200 / 3;
+    const resumed = full(await advance());
+    expect(resumed.message.packetKind).toBeUndefined();
+    expect(resumed.state).toMatchObject({ fixedFrame: 8, paused: false });
+    now += 200 / 3;
+    const afterResume = full(await advance());
+    expect(afterResume.message.packetKind).toBe('source-journal');
+    expect(afterResume.state).toMatchObject({ fixedFrame: 12, paused: false });
+
+    await host.present(9204, host.session, { kind: 'finish-stress' });
+    await start(9205);
+    let staleInvoked = false;
+    await host.runBattleControl(9207, 1, 'click', async () => { staleInvoked = true; });
+    expect(staleInvoked).toBe(false);
+    expect(collector.events().filter(event => event.name === 'rule-control').at(-1)).toMatchObject({
+      battleEpoch: 1, inputSequence: 9207, applied: false,
+    });
+    decoder = new BattleSourcePoseDecoder();
+    const initial = full(await advance());
+    expect(initial.message.battleEpoch).toBe(2);
+    expect(initial.message.packetKind).toBeUndefined();
+    now += 200 / 3;
+    const reopened = full(await advance());
+    expect(reopened.message).toMatchObject({ battleEpoch: 2, packetKind: 'source-journal' });
+    expect(reopened.state).toMatchObject({ fixedFrame: 4, paused: false });
+  } finally { await host.dispose(); }
+}, 30000);
+
+test('semantic damage production matches original normal, critical, heal and late playback operations', async () => {
+  async function run(semanticDamage: boolean, animateHeal: boolean) {
+    const collector = new Collector();
+    const io = nodeIo();
+    let lua!: LuaEngineLike;
+    const host = await makeHost(collector, { gameplay: true, semanticDamage, io: {
+      async loadBytes(path) {
+        const bytes = await io.loadBytes(path);
+        if (animateHeal || !path.endsWith('/ActivityDungeon1017Battle.json')) return bytes;
+        const pkg = JSON.parse(new TextDecoder().decode(bytes));
+        delete pkg.components[pkg.componentIndex.GreenHpNumberTips].transitions;
+        return new TextEncoder().encode(JSON.stringify(pkg));
+      },
+      async createLuaEngine(vendor, wasm) {
+        lua = await io.createLuaEngine(vendor, wasm);
+        return lua;
+      },
+    } });
+    const normalize = (ops: UiOp[]) => ops.map(op => op.op === 'transition-play' ? { ...op, playId: 0 } : op);
+    try {
+      const present = (id: number, signal: Parameters<OriginalUiHost['present']>[2]) => host.present(id, host.session, signal);
+      await present(830, { kind: 'start-stress' });
+      await finishIntro(collector, host);
+      let from = collector.ops().length;
+      await lua.doString(`
+        HurtFixture={uid=100000,UIPosition={x=313.99,y=181.5},cachedDisplayHurtTips={}}
+        HurtFixtureCalls=0
+        local hostCall=__HostCall
+        __HostCall=function(...) HurtFixtureCalls=HurtFixtureCalls+1; return hostCall(...) end
+        local show=MiniGameBattleHurtNum.ShowHurtNum
+        show(HURT_NUM_ENUM.NOR_HURT,-12.9,HurtFixture)
+        show(HURT_NUM_ENUM.CRI_HURT,456,HurtFixture)
+        show(HURT_NUM_ENUM.NOR_TREATMENT,78,HurtFixture)
+        show(HURT_NUM_ENUM.NOR_HURT,90,{uid=100001,cachedDisplayHurtTips={}})
+        __HostCall=hostCall
+      `);
+      const bridgeCalls = await lua.doString('return HurtFixtureCalls');
+      expect(bridgeCalls).toBe(semanticDamage ? 3 : animateHeal ? 39 : 37);
+      await present(831, { kind: 'tick', ms: 0 });
+      const creation = collector.ops().slice(from);
+      const popups = creation.filter(op => op.op === 'child-add').filter(op =>
+        ['12', '456', '78'].includes(op.item.children[0]?.children.find(label => label.name === 'NumberTxt')?.text ?? ''));
+      expect(popups.map(op => op.item.name)).toEqual(['NormalHitNumberTips', 'CritHitNumberTips', 'GreenHpNumberTips']);
+      expect(popups.map(op => child(op.item.children[0]!, 'NumberTxt').text)).toEqual(['12', '456', '78']);
+      const plays = creation.filter(op => op.op === 'transition-play').filter(op => popups.some(popup => popup.item.id === op.id));
+      expect(plays).toHaveLength(animateHeal ? 3 : 2);
+      expect(plays.every(op => op.scaled === true && (semanticDamage ? op.playId < 0 : op.playId > 0))).toBe(true);
+
+      from = collector.ops().length;
+      const criticalId = plays[1]!.playId;
+      await present(832, { kind: 'transition', playId: criticalId, label: 'unused' });
+      expect(collector.ops()).toHaveLength(from);
+      await present(833, { kind: 'transition', playId: criticalId });
+      await present(834, { kind: 'transition', playId: criticalId });
+      const release = collector.ops().slice(from);
+      expect(release).toEqual([{ op: 'child-remove', id: popups[1]!.item.id }]);
+      from = collector.ops().length;
+      await lua.doString('MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_HURT,90,HurtFixture)');
+      await present(835, { kind: 'tick', ms: 0 });
+      const next = collector.ops().slice(from);
+      expect(next).not.toContainEqual(expect.objectContaining({ id: popups[1]!.item.id }));
+      await present(836, { kind: 'tick', ms: 250 });
+      const state = collector.events().filter(event => event.name === 'world').at(-1);
+      await present(837, { kind: 'finish-stress' });
+      from = collector.ops().length;
+      await present(838, { kind: 'transition', playId: plays[0]!.playId });
+      expect(collector.ops()).toHaveLength(from);
+      return { creation: normalize(creation), release, next: normalize(next), state,
+        audio: collector.events().filter(event => event.name === 'audio-play') };
+    } finally { await host.dispose(); }
+  }
+  expect(await run(true, true)).toEqual(await run(false, true));
+  expect(await run(true, false)).toEqual(await run(false, false));
+}, 30000);
+
+test('compact damage popups emit ordered anchors without Worker node trees or playback IDs', async () => {
+  const collector = new Collector();
+  const io = nodeIo();
+  let lua!: LuaEngineLike;
+  const transfers: ArrayBuffer[] = [];
+  const host = await makeHost(collector, {
+    gameplay: true, damageCommands: true,
+    postMessage(message, transferred) {
+      collector.post(message);
+      for (const item of transferred ?? []) if (item instanceof ArrayBuffer) transfers.push(item);
+    },
+    io: { ...io, async createLuaEngine(vendor, wasm) {
+      lua = await io.createLuaEngine(vendor, wasm);
+      return lua;
+    } },
+  });
+  try {
+    await host.present(850, host.session, { kind: 'start-stress' });
+    await finishIntro(collector, host);
+    const from = collector.byType('ops').length;
+    await lua.doString(`
+      local target={uid=17654, UIPosition={x=291.9,y=383.9}, cachedDisplayHurtTips={}}
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_HURT,-136.9,target)
+      __HostCall('obj.set',__HostCall('hud.root'),'x',0)
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.CRI_HURT,389,target)
+      MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_TREATMENT,122,target)
+      return #target.cachedDisplayHurtTips
+    `).then(count => expect(count).toBe(0));
+    await host.present(851, host.session, { kind: 'tick', ms: 0 });
+    const batches = collector.byType('ops').slice(from).filter(message => message.damage);
+    expect(batches).toHaveLength(1);
+    const batch = batches[0]!;
+    expect(batch.damage).toBeInstanceOf(Float64Array);
+    expect(Array.from(batch.damage!).slice(0, 15)).toEqual([
+      0,17654,136,291,343, 1,17654,389,291,343, 2,17654,122,291,343,
+    ]);
+    expect(transfers).toContain(batch.damage!.buffer);
+    const root = collector.lastOpen('MiniGameBattleUIWindow').rootId;
+    expect(batch.ops.slice(0,3)).toMatchObject([
+      { op:'damage-popups', id:root, start:0, count:1 },
+      { op:'set', id:root, key:'x', value:0 },
+      { op:'damage-popups', id:root, start:1, count:expect.any(Number) },
+    ]);
+    expect(batch.ops.some(op => op.op === 'transition-play' && op.playId < 0)).toBe(false);
+    expect(batch.ops.some(op => op.op === 'child-add' && /NumberTips$/.test(op.item.name))).toBe(false);
+  } finally { await host.dispose(); }
+}, 30000);
 
 test('the stress loadout applies all 135 original enhancements and their combat effects before the first tick', async () => {
   const collector = new Collector();

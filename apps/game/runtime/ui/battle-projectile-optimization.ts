@@ -1,3 +1,21 @@
+const originalCatapultSelection = String.raw`              local nearUnitList = MiniGameBattleChoose.GetNearestMonsterForCenterUnit(unit, 20)
+              local nextUnit
+              for i = 1, #nearUnitList do
+                if tempBuff:IsAlreadyInTarget(nearUnitList[i].uid) == false then
+                  nextUnit = nearUnitList[i]
+                  break
+                end
+              end`;
+
+export function adaptFeinisiCatapult(source: string): string {
+  const normalized = source.replaceAll('\r\n', '\n');
+  if (normalized.split(originalCatapultSelection).length !== 2) {
+    throw new Error('Original Feinisi catapult target selection has changed');
+  }
+  return normalized.replace(originalCatapultSelection,
+    '              local nextUnit = __WebFindFeinisiCatapultTarget(unit, tempBuff)');
+}
+
 // Install after the verified original combat modules and the browser platform.
 export const BATTLE_PROJECTILE_OPTIMIZATION = String.raw`
 local PROJECTILE_GRID_CELL = 64
@@ -14,9 +32,9 @@ local originalProcess, originalAddUnit = sceneMgr.UpdateProcess, sceneMgr.AddUni
 local originalNewUnit = MiniGameBattleUnit.NewUnit
 local originalNewBullet = MiniGameBattleBullet.NewBullet
 local originalNearest = choose.GetNearestMonsterForCenterUnit
-local cells, ranks, seen = {}, {}, {}
-local processing, indexedList, indexedCount, usable
-local gridVersion, searchVersion = 0, 0
+local cells, ranks = {}, {}
+local processing, indexedList, indexedCount, indexedMaxRadius, usable
+local gridVersion = 0
 
 local function descending(a, b) return a > b end
 
@@ -29,45 +47,27 @@ end
 local function rebuild(list, count)
   indexedList, indexedCount = list, count
   gridVersion = gridVersion + 1
+  local maxRadius = 0
   for i = count, 1, -1 do
     local monster = list[i]
     local radius, position = monster.coverRadiusR, monster.position
     if radius then
       if not supported(position, radius, MAX_RADIUS) then return false end
-      local minX = floor((position.x - radius) / PROJECTILE_GRID_CELL)
-      local maxX = floor((position.x + radius) / PROJECTILE_GRID_CELL)
-      local minY = floor((position.y - radius) / PROJECTILE_GRID_CELL)
-      local maxY = floor((position.y + radius) / PROJECTILE_GRID_CELL)
-      for y = minY, maxY do
-        local offset = y * GRID_STRIDE
-        for x = minX, maxX do
-          local key = offset + x
-          local bucket = cells[key]
-          if not bucket then
-            bucket = {version = gridVersion, count = 0}
-            cells[key] = bucket
-          elseif bucket.version ~= gridVersion then
-            bucket.version, bucket.count = gridVersion, 0
-          end
-          local index = bucket.count + 1
-          bucket[index], bucket.count = i, index
-        end
+      if radius > maxRadius then maxRadius = radius end
+      local key = floor(position.y / PROJECTILE_GRID_CELL) * GRID_STRIDE + floor(position.x / PROJECTILE_GRID_CELL)
+      local bucket = cells[key]
+      if not bucket then
+        bucket = {version = gridVersion, count = 0}
+        cells[key] = bucket
+      elseif bucket.version ~= gridVersion then
+        bucket.version, bucket.count = gridVersion, 0
       end
+      local index = bucket.count + 1
+      bucket[index], bucket.count = i, index
     end
   end
+  indexedMaxRadius = maxRadius
   return true
-end
-
-local function filter(bullet, list, candidates, count)
-  local hits = {}
-  local previousHits = bullet.hurtUidList
-  for i = 1, count do
-    local monster = list[candidates[i]]
-    if previousHits[monster.uid] == nil and bullet:IsTargetHit(monster) then
-      hits[#hits + 1] = monster
-    end
-  end
-  return hits
 end
 
 local function findHits(bullet, list, count)
@@ -77,36 +77,42 @@ local function findHits(bullet, list, count)
   if not usable then return nil end
 
   local padded = radius + DISTANCE_MARGIN
-  local minX = floor((position.x - padded) / PROJECTILE_GRID_CELL)
-  local maxX = floor((position.x + padded) / PROJECTILE_GRID_CELL)
-  local minY = floor((position.y - padded) / PROJECTILE_GRID_CELL)
-  local maxY = floor((position.y + padded) / PROJECTILE_GRID_CELL)
-  if minX == maxX and minY == maxY then
-    local bucket = cells[minY * GRID_STRIDE + minX]
-    if not bucket or bucket.version ~= gridVersion then return {} end
-    return filter(bullet, list, bucket, bucket.count)
-  end
-
-  searchVersion = searchVersion + 1
+  local reach = padded + indexedMaxRadius
+  local x, y = position.x, position.y
+  local minX = floor((x - reach) / PROJECTILE_GRID_CELL)
+  local maxX = floor((x + reach) / PROJECTILE_GRID_CELL)
+  local minY = floor((y - reach) / PROJECTILE_GRID_CELL)
+  local maxY = floor((y + reach) / PROJECTILE_GRID_CELL)
+  local left, right, bottom, top = x - padded, x + padded, y - padded, y + padded
+  local previousHits = bullet.hurtUidList
   local n = 0
   for y = minY, maxY do
+    local offset = y * GRID_STRIDE
     for x = minX, maxX do
-      local bucket = cells[y * GRID_STRIDE + x]
+      local bucket = cells[offset + x]
       if bucket and bucket.version == gridVersion then
         for i = 1, bucket.count do
           local index = bucket[i]
-          if seen[index] ~= searchVersion then
-            n = n + 1
-            ranks[n], seen[index] = index, searchVersion
+          local monster = list[index]
+          if previousHits[monster.uid] == nil then
+            local p, r = monster.position, monster.coverRadiusR
+            if p.x >= left - r and p.x <= right + r and p.y >= bottom - r and p.y <= top + r and bullet:IsTargetHit(monster) then
+              n = n + 1
+              ranks[n] = index
+            end
           end
         end
       end
     end
   end
-  for i = #ranks, n + 1, -1 do ranks[i] = nil end
-  -- Duplicates and bucket order are internal. Native list ranks set hit order.
-  sort(ranks, descending)
-  return filter(bullet, list, ranks, n)
+  -- IsTargetHit only reads coordinates and radii. Only successful ranks need ordering before native hit effects.
+  if n > 1 and (minX ~= maxX or minY ~= maxY) then
+    for i = #ranks, n + 1, -1 do ranks[i] = nil end
+    sort(ranks, descending)
+  end
+  local hits = {}
+  for i = 1, n do hits[i] = list[ranks[i]] end
+  return hits
 end
 
 function sceneMgr.UpdateProcess()
@@ -182,5 +188,49 @@ function choose.GetNearestMonsterForCenterUnit(center, limit, excluded)
     end
   end
   return result
+end
+
+local CATAPULT_LIMIT = 20
+local function originalCatapultTarget(center, buff)
+  for _, monster in ipairs(choose.GetNearestMonsterForCenterUnit(center, CATAPULT_LIMIT)) do
+    if buff:IsAlreadyInTarget(monster.uid) == false then return monster end
+  end
+end
+
+function __WebFindFeinisiCatapultTarget(center, buff)
+  -- Native sorting keeps only twenty entries before checking visited UIDs. With
+  -- fewer than twenty visited UIDs, a uniquely best unvisited unit is inside that limit.
+  if #buff.cachedTargetArray >= CATAPULT_LIMIT then return originalCatapultTarget(center, buff) end
+  local monsters = MiniGameBattleScene.aliveMonsterList
+  local position = center.position
+  local best, bestDistance, bestX, tied
+  for i = 1, #monsters do
+    local monster = monsters[i]
+    if buff:IsAlreadyInTarget(monster.uid) == false then
+      local target = monster.position
+      local x = target.x
+      local distance = MathUtil.GetVector3Module(MathUtil.GetVector3Subtract(target, position))
+      if not best or distance < bestDistance or (distance == bestDistance and x < bestX) then
+        best, bestDistance, bestX, tied = monster, distance, x, false
+      elseif distance == bestDistance and x == bestX then
+        tied = true
+      end
+    end
+  end
+  -- Equal keys are ordered by native table.sort on the original full sequence.
+  if tied then return originalCatapultTarget(center, buff) end
+  if best then return SimpleCopy(best), true end
+end
+`;
+
+export const REPORT_LINEAR_CATAPULT_USE = String.raw`
+local find=__WebFindFeinisiCatapultTarget
+function __WebFindFeinisiCatapultTarget(...)
+  local target, usedLinear=find(...)
+  if usedLinear then
+    __WebFindFeinisiCatapultTarget=find
+    __HostCall('battle.catapult.used')
+  end
+  return target
 end
 `;

@@ -12,6 +12,7 @@ export function compareSpriteOrder(a: SpriteOrder, b: SpriteOrder): number {
 export function visitWorldLayers(
   sprites: SpriteOrder[], effects: readonly { order: number }[],
   drawSprites: (start: number, end: number) => void, drawEffects: (start: number, end: number) => void,
+  joinEffectOrders = false,
 ): void {
   sprites.sort(compareSpriteOrder);
   let sprite = 0;
@@ -25,7 +26,13 @@ export function visitWorldLayers(
     }
     if (sprite > from) drawSprites(from, sprite);
     let end = start + 1;
-    while (end < effects.length && effects[end]!.order === order) end++;
+    const nextSprite = sprites[sprite];
+    while (end < effects.length) {
+      const nextOrder = effects[end]!.order;
+      if (nextOrder !== order && (!joinEffectOrders ||
+        (nextSprite?.sortingLayer === 0 && nextSprite.sortingOrder <= nextOrder))) break;
+      end++;
+    }
     drawEffects(start, end);
     start = end;
   }

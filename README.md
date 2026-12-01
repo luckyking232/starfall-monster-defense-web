@@ -2,7 +2,7 @@
 
 《星落》活动小游戏「魔物抵御战」的独立网页版。浏览器在本地运行原版 Lua 战斗与 FairyGUI 窗口，保留出怪、角色技能、升级选择和结算规则。支持鼠标和触屏。
 
-**[正式游玩](https://fallstar.online/)** · [测试版](https://luckyking232.github.io/starfall-monster-defense-web/play/) · [下载正式版](https://github.com/luckyking232/starfall-monster-defense-web/releases/latest)
+**[正式游玩](https://fallstar.online/)** · [测试版](https://luckyking232.github.io/starfall-monster-defense-web/play/) · [桌面优化测试版](https://luckyking232.github.io/starfall-monster-defense-web/play/?world=webgl&worldApi=webgl2&worldBatch=1&battleClock=worker&clockWake=message&worldPacket=compact&worldPacketPool=1&publishSteps=4&publishMode=step-pose&sourcePosePackets=1&sourceFullPackets=1&trailHistory=delta&damageBatch=1&damageCommands=1&damageFlatten=1&linearCatapult=1&buffDispatch=indexed&unitMaintenance=lean&summonStorage=weak&annisiCenterSnapshot=1&audioImpactRepeats=1&particleAgeCache=1&rangeGeometry=scalar&emptyTargetClear=1&buffLedger=linked&damageTimeline=sampled&worldLink=direct&renderOwner=worker&effectInverse=linked&buffTargetUidSnapshot=1) · [下载正式版](https://github.com/luckyking232/starfall-monster-defense-web/releases/latest)
 
 ![首关中的蒂娜滚石与防御工事](docs/images/battle.webp)
 
