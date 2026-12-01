@@ -155,10 +155,10 @@ beforeEach(async () => {
 
 afterEach(() => lua.global.close());
 
-test.each([false, true])('checks each displayed Buff once and keeps effect order with lean maintenance %s', async lean => {
+test('lean unit maintenance checks each displayed Buff once and keeps effect order', async () => {
   const sourcePath = 'combat-prefix/inputs/MiniGameBattleUnit.lua';
   const source = readFileSync(join(runtime, sourcePath), 'utf8');
-  await lua.doString(adaptBattleUnitMaintenance(source, sourcePath, lean));
+  await lua.doString(adaptBattleUnitMaintenance(source, sourcePath));
   const queries = await lua.doString(String.raw`
     local ids=MINI_GAME_BUFF_EFFECT_ID
     local unit=Unit(12,MINI_GAME_BATTLE_UNIT_TYPE.NORMAL_ENEMY,0,0,0)

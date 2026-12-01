@@ -64,8 +64,8 @@ function replaceOriginal(source: string, original: string, next: string): string
   return source.replace(original, next);
 }
 
-export function adaptBattleUnitMaintenance(source: string, path: string, lean = true): string {
-  if (lean && path.endsWith('/MiniGameBattleScene.lua')) {
+export function adaptBattleUnitMaintenance(source: string, path: string): string {
+  if (path.endsWith('/MiniGameBattleScene.lua')) {
     let adapted = source.replaceAll('\r\n', '\n');
     const monsterSweep = '  local allMonsterList = MiniGameBattleScene.aliveMonsterList';
     adapted = replaceOriginal(adapted, monsterSweep,
@@ -94,7 +94,6 @@ export function adaptBattleUnitMaintenance(source: string, path: string, lean = 
       adapted = replaceOriginal(adapted, `    elseif ${originalRemove} and `,
         `    elseif ${present} == false and `);
     }
-    if (!lean) return adapted;
     adapted = replaceOriginal(adapted, '        self.needDestroy = true', '        self.needDestroy = true\n        __WebMarkSummonExpiry()');
     adapted = replaceOriginal(adapted, '    self.curState = state\n',
       '    self.curState = state\n    if self.needDestroy == true then __WebMarkSummonExpiry() end\n');

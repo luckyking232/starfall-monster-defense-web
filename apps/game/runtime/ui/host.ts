@@ -1626,7 +1626,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         const path = paths[i]!;
         // Observe the same native writes before specializing the unit step or catapult.
         const poseSource = sourcePoseJournal ? adaptPoseJournalSource(script, path) : script;
-        const maintenanceSource = adaptBattleUnitMaintenance(poseSource, path, options.leanUnitMaintenance === true);
+        const maintenanceSource = options.leanUnitMaintenance ? adaptBattleUnitMaintenance(poseSource, path) : poseSource;
         const summonSource = options.weakSummonStorage ? adaptBattleSummonStorage(maintenanceSource, path, options.leanUnitMaintenance === true) :
           maintenanceSource;
         const source = emptyTargetClear ? adaptEmptyTargetClear(summonSource, path) : summonSource;
