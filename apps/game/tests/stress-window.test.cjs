@@ -224,3 +224,15 @@ test('step poses declare one authoritative step and retain observed encoding and
   assert.equal(result.cost.poseRuleToReceiveMs.p50, 9);
   assert.equal(meter.summarizePublicationCadence(publications, { start: 20, end: 130 }).status, 'over-cap');
 });
+
+test('selects the external window without changing the origin of publication latency', () => {
+  const origin = 1_790_000_000_000;
+  const records = [10, 30, 50].map((at, frame) => ({
+    frame, at: origin + at, receivedAt: origin + at + 5, stateAt: origin + at - 4,
+    publishMode: 'step-pose', publishSteps: 4, publicationKind: 'pose',
+  }));
+  const result = meter.summarizePublicationCadence(records, { start: 20, end: 50 }, origin);
+  assert.equal(result.publications, 1);
+  assert.equal(result.cost.poseReceiveMs.p50, 5);
+  assert.equal(result.cost.poseRuleToReceiveMs.p50, 9);
+});

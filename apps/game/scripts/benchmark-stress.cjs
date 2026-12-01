@@ -799,8 +799,7 @@ async function main(settings) {
         const offsetMs = clock.start.offsetMs;
         const file = output('-world-publications.json');
         fs.writeFileSync(file, JSON.stringify({ window, offsetMs, publications }));
-        result.desktopWindow.publicationCadence = { file, ...summarizePublicationCadence(
-          publications.map(record => ({ ...record, at: record.at - offsetMs })), window) };
+        result.desktopWindow.publicationCadence = { file, ...summarizePublicationCadence(publications, window, offsetMs) };
       }
       flush();
     }

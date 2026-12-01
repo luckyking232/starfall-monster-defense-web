@@ -250,7 +250,7 @@ function auditBenchmarkVariants(requested, observations) {
   return { status: mismatches.length ? 'mismatched' : 'matched', actual: end, mismatches };
 }
 
-function summarizePublicationCadence(records, { start, end }) {
+function summarizePublicationCadence(records, { start, end }, browserToNodeOffsetMs = 0) {
   const byRuleSteps = {};
   const byKind = {};
   const caps = new Set();
@@ -262,8 +262,9 @@ function summarizePublicationCadence(records, { start, end }) {
   let overCap = 0;
   let maxRuleSteps = null;
   for (const record of records) {
-    if (record.at >= end) break;
-    if (record.at >= start) {
+    const windowTime = record.at - browserToNodeOffsetMs;
+    if (windowTime >= end) break;
+    if (windowTime >= start) {
       publications++;
       const kind = record.publicationKind ?? 'unclassified';
       byKind[kind] = (byKind[kind] ?? 0) + 1;
