@@ -199,11 +199,39 @@ function shapeAt(shape: ParticleEmitter['shape'], random: (property: number) => 
 
 const pointShape: { position: Vec3; direction: Vec3 } = { position: [0, 0, 0], direction: [0, 0, 1] };
 
+type ParticleBirth = { index: number; birth: number; life: number };
+
+function singleBurstBirths(source: ParticleEmitter, time: number, instance: number, emitter: number): ParticleBirth[] | undefined {
+  const burst = source.bursts[0];
+  if (!burst || source.bursts.length !== 1 || burst[2] !== 1 || source.loop || source.rate ||
+      !(source.duration > 0) || !Number.isSafeInteger(source.limit) || source.limit <= 0) return undefined;
+  const [offset, count, , interval, chance] = burst;
+  const birth = 0 * source.duration + offset + interval * 0;
+  const shortest = Math.min(...source.life), longest = Math.max(...source.life);
+  // Positive lifetimes at this common birth keep the first limits occupied
+  // until the burst ends. A ring instead keeps the last original indices.
+  if (!Number.isFinite(longest) || !(birth + shortest > birth)) return undefined;
+  const roll = particleRandom(instance, emitter, 0, 31);
+  const emitted = Math.round(evaluateCurve(count, birth, roll));
+  if (birth > time + 1e-6 || roll > chance || (!source.ring && birth + 2 * longest < time)) return [];
+  if (!Number.isSafeInteger(emitted)) return undefined;
+  const start = source.ring ? Math.max(0, emitted - source.limit) : 0;
+  const end = source.ring ? emitted : Math.min(emitted, source.limit);
+  const alive: ParticleBirth[] = [];
+  for (let index = start; index < end; index++) {
+    const life = interpolate(...source.life, particleRandom(instance, emitter, index, 0));
+    if (source.ring || birth + life > time) alive.push({ index, birth, life });
+  }
+  return alive;
+}
+
 function particleBirths(source: ParticleEmitter, time: number, instance: number, emitter: number) {
+  const singleBurst = singleBurstBirths(source, time, instance, emitter);
+  if (singleBurst) return singleBurst;
   const cycle = source.loop ? Math.floor(time / source.duration) : 0;
   const longest = Math.max(...source.life);
   const firstCycle = Math.max(0, cycle - Math.ceil(2 * longest / source.duration));
-  const alive: { index: number; birth: number; life: number }[] = [];
+  const alive: ParticleBirth[] = [];
   for (let i = firstCycle; i <= cycle; i++) {
     const start = i * source.duration;
     const emissions: { index: number; birth: number }[] = [];

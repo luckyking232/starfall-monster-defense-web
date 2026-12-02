@@ -132,6 +132,21 @@ describe('compilePrefabPlayer', () => {
     expect(command?.quad.bottomRight.y).toBeCloseTo(48);
   });
 
+  it('reuses the authored local quad as the same sprite moves between world poses', () => {
+    const data = prefab();
+    const { rect } = data.objects.sprites[0]!;
+    const width = rect.width;
+    const readWidth = vi.fn(() => width);
+    Object.defineProperty(rect, 'width', { get: readWidth });
+    const player = compilePrefabPlayer(data);
+    const [stationary] = player.sample(project);
+    readWidth.mockClear();
+    const [moved] = player.sample(project, { pose: { position: { x: 1,y: 2,z: 3 } } });
+    expect(moved?.frame).toBe(stationary?.frame);
+    expect(moved?.quad.topLeft).toEqual({ x: stationary!.quad.topLeft.x + 10, y: stationary!.quad.topLeft.y - 20, depth: 8 });
+    expect(readWidth).not.toHaveBeenCalled();
+  });
+
   it('skips disabled renderers and descendants of inactive nodes', () => {
     const data = prefab();
     Object.assign(data.objects.gameObjects[0]!, { active: false });

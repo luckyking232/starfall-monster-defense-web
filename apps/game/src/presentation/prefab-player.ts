@@ -241,7 +241,8 @@ export function compilePrefabPlayer(document: PrefabDocument, {
   const clips = prepareClips(document.animations.clips);
   const renderers = document.objects.spriteRenderers.filter(
     (renderer) => renderer.enabled && transforms.has(renderer.gameObject) && (renderer.drawMode ?? 0) === 0,
-  );
+  ).map(renderer => ({ renderer, transform: transforms.get(renderer.gameObject)!,
+    quads: new WeakMap<PrefabSprite, SpriteQuad<Point2>>() }));
 
   return {
     sample(project: OrthographicProjection, {
@@ -257,20 +258,22 @@ export function compilePrefabPlayer(document: PrefabDocument, {
       const time = clip
         ? (clip.loop && clip.duration > 0 ? elapsed % clip.duration : Math.min(elapsed, clip.duration))
         : 0;
-      for (const renderer of renderers) {
-        const transform = transforms.get(renderer.gameObject);
-        if (!transform) continue;
+      for (const { renderer, transform, quads } of renderers) {
         const keys = clip?.targets.get(renderer.gameObject) ?? [];
         const sprite = sprites.get(sampleSprite(keys, time, renderer.sprite));
         if (!sprite?.frame.file || sprite.frame.width <= 0 || sprite.frame.height <= 0) continue;
 
         const model = placement ? compose(placement, transform) : transform;
-        const local = spriteLocalQuad({
-          rect: sprite.rect,
-          pivot: sprite.pivot,
-          pixelsPerUnit: sprite.pixelsToUnits,
-          trim: { ...sprite.textureRect, offset: sprite.textureRectOffset },
-        }, renderer);
+        let local = quads.get(sprite);
+        if (!local) {
+          local = spriteLocalQuad({
+            rect: sprite.rect,
+            pivot: sprite.pivot,
+            pixelsPerUnit: sprite.pixelsToUnits,
+            trim: { ...sprite.textureRect, offset: sprite.textureRectOffset },
+          }, renderer);
+          quads.set(sprite, local);
+        }
         const projectCorner = ({ x, y }: Point2) => project(transformPoint(model, { x, y, z: 0 }));
         const quad = {
           topLeft: projectCorner(local.topLeft),
