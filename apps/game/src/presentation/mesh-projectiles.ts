@@ -371,9 +371,10 @@ export class MeshProjectiles {
       if (dst === 1) additive.add(key);
       const cull = material.cull === 1 ? 'front' : material.cull === 2 ? 'back' : undefined;
       const vertex = stripUnusedEffectLightingInputs(program.vertex, program.fragment);
+      const vertexShader = stripUnusedEffectNormal(vertex, program.fragment);
       try {
         const ready = await renderer.createMaterial({
-          vertexShader: this.omitUnusedEffectInverse ? stripUnusedEffectNormal(vertex, program.fragment) : vertex,
+          vertexShader,
           fragmentShader: program.fragment, textures: materialTextures(catalog, key),
           uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
             _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
