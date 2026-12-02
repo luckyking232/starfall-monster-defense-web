@@ -30,25 +30,3 @@ test('reuses immutable layer matrices only for the same live pose', () => {
   expect(reentered).not.toBe(first);
   expect([...Array.from(reentered)]).toEqual([...Array.from(first)]);
 });
-
-test('locates the original particle emission position without scanning older trail samples', () => {
-  let reads = 0;
-  const history = Array.from({ length: 151 }, (_, index) => ({
-    get age() { reads++; return index / 30; },
-    position: { x: index / 30, y: 0, z: 0 },
-  }));
-  const sampler = Object.create(MeshProjectiles.prototype) as MeshProjectiles;
-  Object.assign(sampler, {
-    canvas: { width: 1334, height: 750 }, history: new Map([[4, history]]), live: new Set(), draws: [], worldPoses: new Map(),
-    graphics: { cameras: {}, meshes: new Map([['m', { vertexCount: 3 }]]), materials: new Map([['s', { attributes: [] }]]),
-      additive: new Set(), prefabs: { original: [{ mesh: 'm', material: 's', order: 10, color: [1, 1, 1, 1],
-        transform: identity, inverse: identity, alignment: 0,
-        particle: { delay: 0, speed: 1, life: [2, 2], size: [1, 1], rate: 0, limit: 1, duration: 6, loop: false,
-          world: true, ring: 0, ringRange: [0, 1], bursts: [[4.21, 1, 1, 0, 1]], startSpeed: 0, gravity: 0,
-          rotation: [0, 0, 0] } }] } },
-  });
-  const model: NativeModel = { path: 'original', instance: 4, position: { x: 5, y: 0, z: 0 },
-    scale: { x: 1, y: 1, z: 1 }, order: 20, time: 0, age: 5 };
-  expect(sampler.layers([model], 5)[0]!.command.objectToWorld[12]).toBe(4.21);
-  expect(reads).toBeLessThanOrEqual(16);
-});

@@ -136,11 +136,23 @@ function alphaAt(keys: Gradient | undefined, time: number): number {
 }
 
 // Source prefabs use Unity Auto Random Seed. Local sampling does not advance the battle RNG.
-function particleRandom(instance: number, emitter: number, particle: number, property: number): number {
-  const seed = Math.imul(instance + 1, 1597334677) ^ Math.imul(emitter + 1, 2246822519)
-    ^ Math.imul(particle + 1, 3266489917) ^ Math.imul(property + 1, 668265263);
+function particleSeed(instance: number, emitter: number, particle: number): number {
+  return Math.imul(instance + 1, 1597334677) ^ Math.imul(emitter + 1, 2246822519) ^ Math.imul(particle + 1, 3266489917);
+}
+
+function propertyRandom(particle: number, property: number): number {
+  const seed = particle ^ Math.imul(property + 1, 668265263);
   const mixed = Math.imul(seed ^ (seed >>> 16), 2146121005);
   return ((mixed ^ (mixed >>> 15)) >>> 0) / 4294967296;
+}
+
+function particleRandom(instance: number, emitter: number, particle: number, property: number): number {
+  return propertyRandom(particleSeed(instance, emitter, particle), property);
+}
+
+// Only the original two-constant curve interpolates between random endpoints.
+function curveRandom(curve: Curve | undefined, seed: number, property: number): number {
+  return typeof curve === 'object' && typeof curve[0] === 'number' ? propertyRandom(seed, property) : 0;
 }
 
 type RotationTerms = [number, number, number, number, number, number];
@@ -271,7 +283,8 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
   const time = seconds * source.speed - source.delay;
   if (time < -1e-6 || !source.limit) return [];
   return particleBirths(source, Math.max(0, time), instance, emitter).map(({ index, birth, life }) => {
-    const random = (property: number) => particleRandom(instance, emitter, index, property);
+    const seed = particleSeed(instance, emitter, index);
+    const random = (property: number) => propertyRandom(seed, property);
     const elapsed = Math.max(0, time - birth);
     const [loopStart, loopEnd] = source.ringRange;
     const loopSpan = Math.max(0.00001, (loopEnd - loopStart) * life);
@@ -283,7 +296,7 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
     let spawn = spawns?.get(index);
     if (!spawn) {
       spawn = { size: interpolate(...source.size, random(1)), shape: shapeAt(source.shape, random),
-        speed: evaluateCurve(source.startSpeed, 0, random(5)) };
+        speed: evaluateCurve(source.startSpeed, 0, curveRandom(source.startSpeed, seed, 5)) };
       if (spawns) {
         // Continuous emitters reuse live births across draws; expired generations have a bounded lifetime here.
         if (spawns.size >= 2 * source.limit) spawns.clear();
@@ -291,9 +304,9 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
       }
     }
     const { size: startingSize, shape, speed: spawnSpeed } = spawn;
-    const gravity = evaluateCurve(source.gravity, normalized, random(6)) * -9.81;
+    const gravity = evaluateCurve(source.gravity, normalized, curveRandom(source.gravity, seed, 6)) * -9.81;
     const velocity = shape.direction.map((dir, axis) => dir * spawnSpeed +
-      evaluateCurve(source.velocity?.[axis], normalized, random(axis + 7))) as Vec3;
+      evaluateCurve(source.velocity?.[axis], normalized, curveRandom(source.velocity?.[axis], seed, axis + 7))) as Vec3;
     const speedModifier = evaluateCurve(source.velocityModifier, normalized, 0, 1);
     for (let axis = 0; axis < 3; axis++) velocity[axis] = velocity[axis]! * speedModifier;
     const limiter = source.velocityLimit;
@@ -318,18 +331,19 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
     // Ring retention still governs position, tint and UV. Keep advancing the rendered rotation
     // while the original model owns the particle, with the source angular-velocity curve.
     const spin = (curve: Curve | undefined, property: number) =>
-      rotationOffset(curve, elapsed, life, source.ring, source.ringRange, random(property));
+      rotationOffset(curve, elapsed, life, source.ring, source.ringRange, curveRandom(curve, seed, property));
     const rotation: Vec3 = [
-      evaluateCurve(source.rotation[0], normalized, random(11)) + spin(source.spinXY?.[0], 17),
-      evaluateCurve(source.rotation[1], normalized, random(12)) + spin(source.spinXY?.[1], 18),
-      evaluateCurve(source.rotation[2], normalized, random(13)) + spin(source.spin, 19)
+      evaluateCurve(source.rotation[0], normalized, curveRandom(source.rotation[0], seed, 11)) + spin(source.spinXY?.[0], 17),
+      evaluateCurve(source.rotation[1], normalized, curveRandom(source.rotation[1], seed, 12)) + spin(source.spinXY?.[1], 18),
+      evaluateCurve(source.rotation[2], normalized, curveRandom(source.rotation[2], seed, 13)) + spin(source.spin, 19)
         + (noise ? jitter * evaluateCurve(noise.rotation, normalized) : 0),
     ];
     const size = [0, 1, 2].map((axis) => startingSize * Math.max(0,
       evaluateCurve(source.sizeOverLife?.[axis] ?? source.sizeOverLife?.[0], normalized, 0, 1)
       + (noise ? jitter * evaluateCurve(noise.size, normalized) : 0))) as Vec3;
+    const colorFraction = source.minColor ? random(14) : 0;
     const sample: ParticleSample = {
-      color: baseColor.map((value, i) => (source.minColor ? interpolate(source.minColor[i]!, value, random(14)) : value) *
+      color: baseColor.map((value, i) => (source.minColor ? interpolate(source.minColor[i]!, value, colorFraction) : value) *
         (i === 3 ? alpha : tint[i]!)),
       size, rotation, position, velocity, emittedAt: (birth + source.delay) / source.speed,
     };
@@ -337,7 +351,7 @@ export function particleSamples(source: ParticleEmitter, baseColor: number[], se
     if (source.tiles && source.flipbook) {
       const [columns, rows] = source.tiles;
       const { frame, start, cycles, row, randomRow } = source.flipbook;
-      const playhead = evaluateCurve(frame, normalized, random(15)) * cycles + evaluateCurve(start, normalized);
+      const playhead = evaluateCurve(frame, normalized, curveRandom(frame, seed, 15)) * cycles + evaluateCurve(start, normalized);
       const phase = playhead - Math.floor(playhead);
       const frameCount = row !== null || randomRow ? columns : rows * columns;
       const sheetIndex = Math.floor(phase * frameCount);

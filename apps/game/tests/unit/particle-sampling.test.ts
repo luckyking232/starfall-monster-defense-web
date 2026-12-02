@@ -21,6 +21,16 @@ const emitter: ParticleEmitter = {
 const color = [1, 1, 1, 1];
 
 describe('particle angular velocity', () => {
+  it('only samples random properties used by the authored particle curves', () => {
+    const source: ParticleEmitter = { ...emitter, bursts:[[0,1,1,0,1]], rotation:[0,0,0], spin:0 };
+    const hash = vi.spyOn(Math, 'imul');
+    try {
+      const sample = particleSamples(source, color, .25, 7, 1)[0]!;
+      expect(sample.rotation).toEqual([0,0,0]);
+      expect(sample.position).toEqual([0,0,.25]);
+      expect(hash.mock.calls.length).toBeLessThan(35);
+    } finally { hash.mockRestore(); }
+  });
   it('reuses only birth properties across movement, backwards sampling and emitter cycles', () => {
     const source: ParticleEmitter = { ...emitter, loop:true, rate:4, limit:3, life:[.2,.8], size:[.3,1.8],
       startSpeed:[.1,.9], spin:2, shape:{kind:0,radius:1,thickness:.4,coneAngle:25,arc:145,

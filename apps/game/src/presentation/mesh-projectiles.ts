@@ -182,14 +182,8 @@ function translate(matrix: Float32Array, delta: Vec3) {
 }
 
 function positionBehind(history: PositionHistory[], age: number): Point3 {
-  // Each instance appends only increasing ages, or starts a new history.
-  let after = 0, end = history.length;
-  while (after < end) {
-    const middle = (after + end) >>> 1;
-    if (history[middle]!.age > age) end = middle;
-    else after = middle + 1;
-  }
-  if (after === history.length) return history.at(-1)!.position;
+  const after = history.findIndex(({ age: stored }) => stored > age);
+  if (after === -1) return history.at(-1)!.position;
   if (after === 0) return history[0]!.position;
   const prev = history[after - 1]!, next = history[after]!;
   const ratio = (age - prev.age) / (next.age - prev.age);
