@@ -1,4 +1,5 @@
 import { assetUrl } from '../platform/assets';
+import { sha256Hex } from '../platform/sha256';
 
 export interface FguiTextFormat {
   font: string;
@@ -209,7 +210,7 @@ export class PackageRegistry {
       const response = await fetch(assetUrl(`fgui/${entry.json}`));
       if (!response.ok) throw new Error(`FGUI 包加载失败：${entry.name}`);
       const bytes = new Uint8Array(await response.arrayBuffer());
-      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (value) => value.toString(16).padStart(2, '0')).join('');
+      const digest = await sha256Hex(bytes);
       if (digest !== entry.jsonSha256) throw new Error(`FGUI 包校验失败：${entry.name}`);
       return JSON.parse(new TextDecoder().decode(bytes)) as FguiPackage;
     }));
