@@ -17,7 +17,7 @@ import { OriginalUiClient } from './ui/client';
 import { OriginalUiWindow } from './ui/original-window';
 import { element } from './scenes/dom';
 import { WebSettings } from './ui/web-settings';
-import { BattleWait } from './ui/battle-wait';
+import { BattleWait, prepareBattleResource } from './ui/battle-wait';
 import { EndlessRecordView } from './ui/endless-record-view';
 import type { UiEvent, UiStressLoadoutReport } from '../runtime/ui/protocol';
 import type { DirectDrawReceipt } from '../runtime/ui/direct-battle-port';
@@ -148,7 +148,10 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   }
 
   async function prepareCurtain(): Promise<void> {
-    await Promise.all([loading.prepare(), view.runtime.prepareWindows(loadingWindow)]);
+    await Promise.all([
+      prepareBattleResource('原版过场特效', () => loading.prepare()),
+      prepareBattleResource('原版过场界面（FGUI）', () => view.runtime.prepareWindows(loadingWindow)),
+    ]);
   }
 
   function prefetchBattle(): void {
@@ -403,7 +406,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       musicSkipped = false;
       queuedMusic = undefined;
       battleWait.open();
-      waitingForCurtain = battleWait.prepare({label:'过场画面',prepare:prepareCurtain});
+      waitingForCurtain = battleWait.prepare({label:'过场画面',stageId:event.stageId,prepare:prepareCurtain});
       waitingForWorld = Promise.all([
         waitingForCurtain,
         battleWait.prepare({label:'战场画面',prepare:() => prepareWorld(event.stageId,event.battleEpoch)}),

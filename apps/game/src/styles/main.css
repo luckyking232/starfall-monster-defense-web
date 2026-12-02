@@ -91,9 +91,13 @@ button:focus-visible {
 
 .battle-wait:not([hidden]) { position:absolute; inset:0; z-index:6; display:grid; align-items:end; justify-items:center; padding-bottom:9cqh; background:#131319; }
 .battle-wait.with-original { background:transparent; }
-.battle-wait-list { text-align:center; color:#f5e8cc; font-size:clamp(12px,2cqh,18px); }
+.battle-wait-list { max-width:min(36rem,calc(100% - 1.25rem)); max-height:82cqh; overflow:auto; text-align:center; color:#f5e8cc; font-size:clamp(12px,2cqh,18px); }
 .battle-wait-list:not(:empty) { padding:.4em 1em; background:#17151ce8; border:1px solid #72624a; }
 .battle-wait-row button { margin-inline-start:.6em; padding:.25em .55em; color:#ffebbf; background:#392e25; border:1px solid #ad9261; cursor:pointer; }
+.battle-wait-reason { margin:.35em 0; overflow-wrap:anywhere; }
+.battle-wait-diagnostic summary { width:fit-content; margin:.25em auto; text-decoration:underline; cursor:pointer; }
+.battle-wait-diagnostic textarea { display:block; width:100%; max-height:30cqh; min-height:2.5em; margin:.35em 0; padding:.35em; resize:none; color:inherit; background:#1d1a24; }
+.battle-wait-copy-status { margin-inline-start:.5em; }
 .screen[hidden] { display:none; }
 
 .screen-background {
