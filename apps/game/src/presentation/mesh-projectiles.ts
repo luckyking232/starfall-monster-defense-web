@@ -73,9 +73,11 @@ interface ProjectileRequest {
   pending?: Promise<void>;
 }
 
-function projectileGraphics(canvas: HTMLCanvasElement | OffscreenCanvas, batchEffects: boolean, preferWebGL2: boolean) {
+function projectileGraphics(canvas: HTMLCanvasElement | OffscreenCanvas, batchEffects: boolean, preferWebGL2: boolean,
+  preserveDrawingBuffer: boolean) {
   return {
-    renderer: new GlMeshRenderer(canvas, true, batchEffects, typeof OffscreenCanvas === 'function' && canvas instanceof OffscreenCanvas, preferWebGL2),
+    renderer: new GlMeshRenderer(canvas, true, batchEffects, typeof OffscreenCanvas === 'function' && canvas instanceof OffscreenCanvas,
+      preferWebGL2, preserveDrawingBuffer),
     meshes: new Map<string, ReturnType<GlMeshRenderer['createMesh']>>(),
     materials: new Map<string, Material>(),
     materialLoads: new Map<string, Promise<void>>(),
@@ -261,11 +263,11 @@ export class MeshProjectiles {
     private readonly callbacks: {restored?: () => void; fail: (reason: unknown) => void},
     private readonly canvas: HTMLCanvasElement | OffscreenCanvas = document.createElement('canvas'),
     private readonly batchEffects = false, private readonly preferWebGL2 = false, shareParticleAges = false,
-    private readonly omitUnusedEffectInverse = false) {
+    private readonly omitUnusedEffectInverse = false, private readonly preserveDrawingBuffer = true) {
     this.canvas.width = width;
     this.canvas.height = height;
     this.ageSamples = shareParticleAges ? new ParticleAgeCache() : undefined;
-    this.graphics = projectileGraphics(canvas, batchEffects, preferWebGL2);
+    this.graphics = projectileGraphics(canvas, batchEffects, preferWebGL2, preserveDrawingBuffer);
     this.recovery = new GlContextRecovery(canvas, this.renderer.gl, () => this.renderer.invalidate(), this.restore);
   }
 
@@ -282,7 +284,7 @@ export class MeshProjectiles {
 
   private readonly restore = () => {
     try {
-      this.graphics = projectileGraphics(this.canvas, this.batchEffects, this.preferWebGL2);
+      this.graphics = projectileGraphics(this.canvas, this.batchEffects, this.preferWebGL2, this.preserveDrawingBuffer);
       const request = this.requested;
       // Pending callers already wait for this context and retain their own error handling.
       const rebuilding = request?.prepared ? this.loadWhenAvailable(request) : Promise.resolve();

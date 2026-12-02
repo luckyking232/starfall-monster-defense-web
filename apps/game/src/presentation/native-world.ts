@@ -212,7 +212,7 @@ export class NativeBattlefield {
       }
       this.effects = new MeshProjectiles(canvas.width, canvas.height, 'battle', this.callbacks,
         merged ? canvas : undefined, merged && this.batchEffects, merged && this.preferWebGL2, merged && this.shareParticleAges,
-        merged && this.omitUnusedEffectInverse);
+        merged && this.omitUnusedEffectInverse, !this.surface || !merged);
       if (isDomCanvas(canvas)) this.parent?.replaceChildren(canvas);
     } catch (error) {
       this.disposeGraphics();

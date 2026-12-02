@@ -437,15 +437,15 @@ export class GlMeshRenderer {
   private invalidated = false;
 
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas, private readonly compositeEffects = false, batchEffects = false,
-    private readonly bitmapTextures = false, preferWebGL2 = false) {
+    private readonly bitmapTextures = false, preferWebGL2 = false, preserveDrawingBuffer = true) {
     const attributes = {
-      alpha: true, premultipliedAlpha: compositeEffects, preserveDrawingBuffer: true, depth: false,
+      alpha: true, premultipliedAlpha: compositeEffects, preserveDrawingBuffer, depth: false,
     };
     const modern = preferWebGL2 ? canvas.getContext('webgl2',attributes) as WebGL2RenderingContext | null : null;
     const gl = modern ?? canvas.getContext('webgl',attributes) as WebGLRenderingContext | null;
     if (!gl) throw new Error('Could not create a battlefield WebGL context.');
     const setup = gl.getContextAttributes();
-    if (!setup?.alpha || !setup.preserveDrawingBuffer) {
+    if (!setup?.alpha || (preserveDrawingBuffer && !setup.preserveDrawingBuffer)) {
       throw glFailure(gl, 'A transparent WebGL drawing buffer with preservation is required.');
     }
     this.gl = gl;
