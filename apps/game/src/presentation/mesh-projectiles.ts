@@ -1,6 +1,6 @@
 import { GlMeshRenderer, loadBattleImage, type BattleImage, type GlMeshTexture } from './gl-mesh';
 import { GlContextLost, GlContextRecovery } from './gl-context';
-import { stripUnusedEffectLightingInputs, stripUnusedEffectNormal } from './effect-shader';
+import { stripUnusedEffectVertexInputs } from './effect-shader';
 import type { NativeModel } from './native-world';
 import type { Point3 } from './orthographic';
 import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample, type ParticleSpawnCache } from './particle-sampling';
@@ -44,6 +44,7 @@ interface Catalog {
   meshes: Record<string, Mesh>;
   shaders: Record<string, { vertex: string; fragment: string }>;
   materials: Record<string, {
+    name: string;
     shader: string;
     scalars: Record<string, number>;
     vectors: Record<string, number[]>;
@@ -73,7 +74,7 @@ interface ProjectileRequest {
   pending?: Promise<void>;
 }
 
-function projectileGraphics(canvas: HTMLCanvasElement | OffscreenCanvas, batchEffects: boolean, preferWebGL2: boolean,
+function projectileGraphics(canvas: HTMLCanvasElement | OffscreenCanvas, batchEffects: boolean, preferWebGL2: boolean | 'required',
   preserveDrawingBuffer: boolean) {
   return {
     renderer: new GlMeshRenderer(canvas, true, batchEffects, typeof OffscreenCanvas === 'function' && canvas instanceof OffscreenCanvas,
@@ -99,7 +100,7 @@ let library: Promise<Catalog> | undefined;
 
 function loadCatalog(): Promise<Catalog> {
   library ??= fetch(new URL('mesh-effects.json', root())).then(response => {
-    if (!response.ok) throw new Error('无法读取原生特效材质与网格');
+    if (!response.ok) throw new Error(`无法读取原生特效材质与网格（HTTP ${response.status}）`);
     return response.json() as Promise<Catalog>;
   }).catch(error => {
     library = undefined;
@@ -262,7 +263,7 @@ export class MeshProjectiles {
   constructor(width: number, height: number, private readonly group: 'battle' | 'loading',
     private readonly callbacks: {restored?: () => void; fail: (reason: unknown) => void},
     private readonly canvas: HTMLCanvasElement | OffscreenCanvas = document.createElement('canvas'),
-    private readonly batchEffects = false, private readonly preferWebGL2 = false, shareParticleAges = false,
+    private readonly batchEffects = false, private readonly preferWebGL2: boolean | 'required' = false, shareParticleAges = false,
     private readonly omitUnusedEffectInverse = false, private readonly preserveDrawingBuffer = true) {
     this.canvas.width = width;
     this.canvas.height = height;
@@ -369,16 +370,22 @@ export class MeshProjectiles {
       const [src, dst] = material.blend;
       if (dst === 1) additive.add(key);
       const cull = material.cull === 1 ? 'front' : material.cull === 2 ? 'back' : undefined;
-      const vertex = stripUnusedEffectLightingInputs(program.vertex, program.fragment);
-      const ready = await renderer.createMaterial({
-        vertexShader: this.omitUnusedEffectInverse ? stripUnusedEffectNormal(vertex, program.fragment) : vertex,
-        fragmentShader: program.fragment, textures: materialTextures(catalog, key),
-        uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
-          _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
-        blend: { src: blend[src]!, dst: blend[dst]! },
-        ...(cull ? { cull } : {}),
-      });
-      materials.set(key, ready);
+      const vertexShader = stripUnusedEffectVertexInputs(program.vertex, program.fragment);
+      try {
+        const ready = await renderer.createMaterial({
+          vertexShader,
+          fragmentShader: program.fragment, textures: materialTextures(catalog, key),
+          uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
+            _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
+          blend: { src: blend[src]!, dst: blend[dst]! },
+          ...(cull ? { cull } : {}),
+        });
+        materials.set(key, ready);
+      } catch (cause) {
+        if (this.group !== 'loading' || cause instanceof GlContextLost) throw cause;
+        const details = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`${material.name} (${material.shader})：${details}`, { cause });
+      }
     })().finally(() => materialLoads.delete(key));
     materialLoads.set(key, load);
     return load;
