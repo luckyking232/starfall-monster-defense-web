@@ -1,5 +1,6 @@
 import { UI_PRELUDE_LUA } from './prelude';
 import { randomId } from '../../src/platform/random-id';
+import { sha256Hex } from '../../src/platform/sha256';
 import { ensureLuaWorkerWebAssembly, importVerifiedWorkerScript, LUA_WASM_FALLBACK } from '../lua-worker';
 import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from './battle-hurt-display-optimization';
 import { bindDamagePopupWriter, DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
@@ -276,11 +277,6 @@ type Task =
   | { kind: 'window.message'; record: WindowRecord; msgId: number; token: number }
   | { kind: 'net.rsp'; msgName: string; payload: string; token: number; record: WindowRecord | null }
   | { kind: 'net.err'; msgName: string; code: string; token: number; record: WindowRecord | null };
-
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', bytes as BufferSource);
-  return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, '0')).join('');
-}
 
 function defaultIo(runtimeBase: string): UiHostIo {
   return {

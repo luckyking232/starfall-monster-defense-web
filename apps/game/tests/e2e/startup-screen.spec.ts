@@ -1,12 +1,26 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { openChooser, originalClick } from './navigation';
 
 const uiManifest = /\/assets\/(?:release-[a-f0-9]+\/)?runtime\/ui\/manifest\.json$/;
 const commonFontUrl = /\/source-han-sans-common-[^/]+\.woff2$/;
 const fullFontUrl = /\/source-han-sans-full-[^/]+\.woff2$/;
+const verifiedStartupAsset = /\/runtime\/ui\/original\/Activity17MiniGame2MainWindow\.lua$/;
+const missingSubtle = "Object.defineProperty(globalThis.crypto, 'subtle', {value:undefined, configurable:true});";
 // U+20BB7 is in the original full face and outside the generated common face.
 const rareSaveName = '夜巡𠮷';
 const rareFontRange = 'U+20BB7';
+
+async function maskStartupApis(page: Page, missing: string, includeBattleWorker = false): Promise<() => boolean> {
+  await page.addInitScript({content:missing});
+  let rulesPatched = false;
+  const workers = includeBattleWorker ? /\/(?:ui-host-worker|offscreen-battle-worker-[^/]+)\.js$/ : '**/ui-host-worker.js';
+  await page.route(workers, async route => {
+    const source = await route.fetch();
+    rulesPatched ||= route.request().url().endsWith('/ui-host-worker.js');
+    await route.fulfill({contentType:'text/javascript', body:missing + '\n' + await source.text()});
+  });
+  return () => rulesPatched;
+}
 
 test('首次启动在脚本和资源等待时保持可见并显示真实进度', async ({ page }) => {
   let resume!: () => void;
@@ -93,25 +107,20 @@ test('没有浏览器解压 API 时，使用相同的原格式词条进入游戏
   await expect(page.getByRole('region', {name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
   expect((await (await table).body()).byteLength).toBeLessThan(50000);
 });
-test('旧移动浏览器没有新版 UUID 和集合方法时能读档并打开原版战场', async ({page}) => {
+test('旧移动浏览器没有 Web Crypto 摘要、UUID 和集合方法时能读档并进入第一关', async ({page}) => {
   test.setTimeout(120000);
-  const missing = `
+  const missing = `${missingSubtle}
     delete Crypto.prototype.randomUUID;
     delete Array.prototype.at;
     delete Object.hasOwn;
     delete String.prototype.replaceAll;
     delete AbortSignal.prototype.throwIfAborted;
   `;
-  await page.addInitScript({content: missing});
-  let rulesPatched = false;
-  await page.route(/\/(?:ui-host-worker|offscreen-battle-worker-[^/]+)\.js$/, async route => {
-    const source = await route.fetch();
-    rulesPatched ||= route.request().url().endsWith('/ui-host-worker.js');
-    await route.fulfill({response:source,body:missing + '\n' + await source.text()});
-  });
+  const rulesPatched = await maskStartupApis(page,missing,true);
   await page.goto('./');
   await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
-  expect(rulesPatched).toBe(true);
+  expect(rulesPatched()).toBe(true);
+  expect(await page.evaluate(() => typeof globalThis.crypto.subtle)).toBe('undefined');
   await page.getByRole('button',{name:'网页设置',exact:true}).click();
   await page.getByRole('button',{name:'存档',exact:true}).click();
   await page.getByLabel('存档名称').fill('兼容档');
@@ -127,5 +136,30 @@ test('旧移动浏览器没有新版 UUID 和集合方法时能读档并打开�
   await openChooser(page);
   await originalClick(page,145,274);
   await expect(page.getByRole('region',{name:'魔物抵御战战场',exact:true})).toBeVisible({timeout:45000});
+  await expect(page.locator('body')).toHaveAttribute('data-map','map1');
+  await expect(page.getByLabel('战场画面',{exact:true})).toBeVisible();
   await expect(page.locator('.battle-wait')).toBeHidden();
+});
+
+test('没有 Web Crypto 摘要时仍拒绝校验不符的启动资源并允许重试', async ({page}) => {
+  test.setTimeout(90000);
+  const rulesPatched = await maskStartupApis(page,missingSubtle);
+  await page.route(verifiedStartupAsset, async route => {
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    const original = await response.body();
+    const body = Buffer.concat([original, Buffer.from('\n')]);
+    await route.fulfill({status:200,contentType:'text/plain; charset=utf-8',body});
+  },{times:1});
+  await page.goto('./');
+  const retry = page.getByRole('button',{name:'重新加载'});
+  await expect(retry).toBeVisible({timeout:30000});
+  await expect(page.locator('#startup-phase')).toContainText(
+    'runtime-hash: assets/runtime/ui/original/Activity17MiniGame2MainWindow.lua');
+  await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toHaveCount(0);
+  expect(rulesPatched()).toBe(true);
+  expect(await page.evaluate(() => typeof globalThis.crypto.subtle)).toBe('undefined');
+  await retry.click();
+  await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
+  await expect(page.locator('#startup')).toHaveCount(0);
 });
