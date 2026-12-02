@@ -1,6 +1,7 @@
 import { test,expect } from '@playwright/test';
 import { openChooser,originalClick } from './navigation';
 import type { UiHostMessage } from '../../runtime/ui/protocol';
+import type { DirectDrawReceipt } from '../../runtime/ui/direct-battle-port';
 
 const routes = [
   { stage: 1, startY: 274, nextY: 444, frame: 4181, kills: 205, picks: [0,0,0,1,0,1,1,1,1,1,1] },
@@ -12,7 +13,7 @@ for (const routeConfig of routes) test(`stage ${routeConfig.stage} victory saves
   test.setTimeout(420000);
   // Match the winning original-rule replay in ui-host.test.ts. Only RNG is fixed.
   const originalSeed = "  math.randomseed(__HostCall('rng.seed'),args.stageId)\n  originalInit(args)";
-  await page.route('**/assets/ui-host-worker.js', async (route) => {
+  await page.route(/\/assets\/(?:release-[a-f0-9]+\/)?ui-host-worker\.js$/, async (route) => {
     const response = await route.fetch();
     const source = await response.text();
     expect(source).toContain(originalSeed);
@@ -48,6 +49,16 @@ for (const routeConfig of routes) test(`stage ${routeConfig.stage} victory saves
     const observed={frame:0,speed:1,choiceListId:0,cards:[] as {id:number;shown:boolean}[], chooserListId:0, chooserScroll:0, starts:[] as number[],
       result:null as null | {win:boolean;frame:number;wave:number;kills:number},errors:[] as string[]};
     Object.assign(window,{observedRun:observed});
+    window.addEventListener('starfall:direct-drawn', event => {
+      const receipt = (event as CustomEvent<DirectDrawReceipt>).detail;
+      observed.frame = receipt.frame;
+      observed.speed = receipt.speedIndex ?? 1;
+    });
+    window.addEventListener('starfall:compact-world', event => {
+      const { state } = (event as CustomEvent<{state:{fixedFrame:number;speedIndex:number|null}}>).detail;
+      observed.frame = state.fixedFrame;
+      observed.speed = state.speedIndex ?? 1;
+    });
     window.Worker=class extends OriginalWorker {
       constructor(url:string|URL,options?:WorkerOptions){
         super(url,options);

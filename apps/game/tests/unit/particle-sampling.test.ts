@@ -21,6 +21,17 @@ const emitter: ParticleEmitter = {
 const color = [1, 1, 1, 1];
 
 describe('particle angular velocity', () => {
+  it('reuses only birth properties across movement, backwards sampling and emitter cycles', () => {
+    const source: ParticleEmitter = { ...emitter, loop:true, rate:4, limit:3, life:[.2,.8], size:[.3,1.8],
+      startSpeed:[.1,.9], spin:2, shape:{kind:0,radius:1,thickness:.4,coneAngle:25,arc:145,
+        scale:[1,2,1],position:[.5,.25,0],rotation:[0,0,35],randomDirection:.3,sphericalDirection:.1} };
+    const cache = new Map();
+    for (const time of [0,.1,.3,1,1.5,2.5,4,6,20,2.5]) {
+      expect(particleSamples(source,color,time,59,2,cache)).toEqual(particleSamples(source,color,time,59,2));
+      expect(cache.size).toBeLessThanOrEqual(2 * source.limit);
+    }
+  });
+
   it('rotates a retained particle without restarting emission or position', () => {
     const source = { ...emitter, spin: 2 };
     const first = particleSamples(source, color, 2, 1, 0)[0]!;

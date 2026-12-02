@@ -20,7 +20,7 @@ test('the opening characters draw their original projectile shader and mesh in b
       }
     };
   });
-  await page.goto('./');
+  await page.goto('./?battleProfile=custom');
   await openChooser(page);
   await originalClick(page, 145, 274);
   await expect.poll(() => page.evaluate(() =>

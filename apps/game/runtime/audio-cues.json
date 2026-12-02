@@ -276,6 +276,7 @@
       "duration": 40802
     },
     "event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000118_tianfu": {
+      "maxInstances": 3,
       "samples": [
         {
           "file": "20_MiniGame022_10000118_tianfu.wav",

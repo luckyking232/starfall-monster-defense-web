@@ -4,10 +4,14 @@ import ts from 'typescript';
 import type { GlMeshRenderer } from '../../src/presentation/gl-mesh';
 
 function rendererScript(): string {
-  return ts.transpileModule(
-    readFileSync(new URL('../../src/presentation/gl-mesh.ts', import.meta.url), 'utf-8'),
+  const compile = (name: string) => ts.transpileModule(
+    readFileSync(new URL(`../../src/presentation/${name}.ts`, import.meta.url), 'utf-8'),
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
   ).outputText;
+  const dependencies = Object.fromEntries(['gl-context', 'gl-mesh-batch'].map(name => [`./${name}`, compile(name)]));
+  return `const modules = ${JSON.stringify(dependencies)};
+  const require = name => { const out = {}; new Function('exports', modules[name])(out); return out; };
+  ${compile('gl-mesh')}`;
 }
 
 test('draws shared static meshes with Unity matrix columns and packed UVs', async ({ page }) => {
@@ -206,4 +210,126 @@ test('loads images with texture wrapping, honors blend factors and rejects NPOT 
   }
   expect(outcome.blended.slice(2)).toEqual([0, 191]);
   expect(outcome.npotError).toContain('non-power-of-two');
+});
+
+test('instanced effects retain indexed transparency order and per-particle streams', async ({ page }) => {
+  const result = await page.evaluate(async (script) => {
+    const out = {} as { GlMeshRenderer: typeof GlMeshRenderer };
+    new Function('exports', script)(out);
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const offset = (x: number) => [...identity.slice(0, 12), x, 0, 0, 1];
+    const bitmap = document.createElement('canvas');
+    bitmap.width = 2;
+    bitmap.height = 1;
+    const brush = bitmap.getContext('2d')!;
+    brush.fillStyle = '#fff';
+    brush.fillRect(0, 0, 1, 1);
+    brush.fillStyle = '#f0f';
+    brush.fillRect(1, 0, 1, 1);
+    const paint = async (instanced: boolean, modern = false) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 32;
+      const attrs = {alpha:true,premultipliedAlpha:true,preserveDrawingBuffer:true,depth:false};
+      const modernGl = modern ? canvas.getContext('webgl2',attrs) as WebGL2RenderingContext | null : null;
+      if (modern && !modernGl) throw new Error('WebGL2 is unavailable on this test device');
+      const gl: WebGLRenderingContext = modernGl ?? canvas.getContext('webgl', attrs) as WebGLRenderingContext;
+      const hardware = !modernGl ? gl.getExtension('ANGLE_instanced_arrays')! : null;
+      const calls: number[] = [];
+      const draw = gl.drawElements.bind(gl);
+      gl.drawElements = (...args) => { calls.push(1); draw(...args); };
+      const getExtension = gl.getExtension.bind(gl);
+      if (modernGl) {
+        const drawInstanced = modernGl.drawElementsInstanced.bind(modernGl);
+        modernGl.drawElementsInstanced = (...args) => {calls.push(args[4]);drawInstanced(...args);};
+      }
+      if (hardware) gl.getExtension = ((name: string) => name === 'ANGLE_instanced_arrays' ? {
+        vertexAttribDivisorANGLE: hardware.vertexAttribDivisorANGLE.bind(hardware),
+        drawArraysInstancedANGLE: hardware.drawArraysInstancedANGLE.bind(hardware),
+        drawElementsInstancedANGLE: (...args: Parameters<typeof hardware.drawElementsInstancedANGLE>) => {
+          calls.push(args[4]); hardware.drawElementsInstancedANGLE(...args);
+        },
+      } : getExtension(name)) as typeof gl.getExtension;
+      const renderer = new out.GlMeshRenderer(canvas, true, instanced, false, modern);
+      const vertexShader = `
+        attribute vec4 in_POSITION0;
+        attribute mediump vec4 in_COLOR0;
+        attribute highp vec4 in_TEXCOORD0;
+        attribute highp vec4 in_TEXCOORD1;
+        uniform vec4 hlslcc_mtx4x4unity_ObjectToWorld[4];
+        uniform vec4 hlslcc_mtx4x4unity_WorldToObject[4];
+        varying vec4 tint;
+        varying vec2 uv;
+        void main() {
+          gl_Position = in_POSITION0.x * hlslcc_mtx4x4unity_ObjectToWorld[0]
+            + in_POSITION0.y * hlslcc_mtx4x4unity_ObjectToWorld[1] + hlslcc_mtx4x4unity_ObjectToWorld[3];
+          float localX = gl_Position.x + hlslcc_mtx4x4unity_WorldToObject[3].x;
+          tint = in_COLOR0 * vec4(in_TEXCOORD1.x + in_TEXCOORD0.z, 1.0, 1.0,
+            abs(localX - in_POSITION0.x) < 0.001 ? 1.0 : 0.0);
+          uv = in_TEXCOORD0.xy;
+        }`;
+      const fragmentShader = `precision highp float; uniform sampler2D atlas; varying vec4 tint; varying vec2 uv;
+        void main() { gl_FragColor = texture2D(atlas, uv) * tint; }`;
+      const shader = { vertexShader, fragmentShader, textures: { atlas: { url: bitmap.toDataURL(),
+        filter: 'point', wrapU: 'repeat', wrapV: 'clamp' } } } as const;
+      const alpha = await renderer.createMaterial({ ...shader, blend: { src: gl.SRC_ALPHA, dst: gl.ONE_MINUS_SRC_ALPHA } });
+      const additive = await renderer.createMaterial({ ...shader, blend: { src: gl.SRC_ALPHA, dst: gl.ONE } });
+      const mesh = renderer.createMesh({
+        vertices: [-0.625, -0.625, 0, 0.625, -0.625, 0, 0.625, 0.625, 0, -0.625, 0.625, 0],
+        colors: [1, 0.5, 1, 1, 1, 0.5, 1, 1, 1, 0.5, 1, 1, 1, 0.5, 1, 1],
+        uv0: [0, 0, 0, 0, 0, 0, 0, 0], uv1: [0.25, 0, 0.25, 0, 0.25, 0, 0.25, 0],
+        texcoord1: new Float32Array(16).fill(0.75), indices: [0, 1, 2, 0, 2, 3],
+      });
+      const base = { mesh, material: alpha, viewProjection: identity, time: [0, 0, 0, 0], cameraPosition: [0, 0, 0] };
+      const commands = [
+        { ...base, objectToWorld: offset(-0.25), worldToObject: offset(0.25), vertexColor: [1, 0.5, 0, 0.5],
+          uvRect: [1, 1, 1.25, 0] as const, custom1: [0.25, 0, 0, 0] },
+        { ...base, objectToWorld: offset(0.25), worldToObject: offset(-0.25), vertexColor: [1, 1, 0.5, 0.5],
+          uvRect: [1, 1, 1.75, 0] as const, custom1: [0.75, 0, 0, 0] },
+        { ...base, material: additive, objectToWorld: identity, worldToObject: identity, vertexColor: [0, 1, 0, 0.25] },
+        { ...base, objectToWorld: offset(-0.25), worldToObject: offset(0.25), vertexColor: [0, 0, 1, 0.25] },
+        { ...base, objectToWorld: offset(0.25), worldToObject: offset(-0.25), vertexColor: [1, 0, 0, 0.25] },
+      ].map(command => ({ command }));
+      renderer.beginFrame();
+      renderer.drawRange(commands, 0, commands.length);
+      renderer.endFrame();
+      const pixels = new Uint8Array(32 * 32 * 4);
+      gl.readPixels(0, 0, 32, 32, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      renderer.dispose();
+      return { calls, pixels: [...pixels] };
+    };
+    return { legacy: await paint(false), batched: await paint(true), webgl2:await paint(true,true) };
+  }, rendererScript());
+  expect(result.legacy.calls).toEqual([1, 1, 1, 1, 1]);
+  expect(result.batched.calls).toEqual([2, 1, 2]);
+  expect(result.legacy.pixels.some(value => value > 0)).toBe(true);
+  expect(result.batched.pixels).toEqual(result.legacy.pixels);
+  expect(result.webgl2.calls).toEqual(result.batched.calls);
+  expect(result.webgl2.pixels).toEqual(result.legacy.pixels);
+});
+
+test('WebGL2 treats index 65535 as a vertex instead of restarting the primitive', async ({ page }) => {
+  const result = await page.evaluate(async script => {
+    const out = {} as { GlMeshRenderer: typeof GlMeshRenderer };
+    new Function('exports', script)(out);
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 16;
+    const renderer = new out.GlMeshRenderer(canvas, false, false, false, true);
+    const vertices = new Float32Array(65536 * 3);
+    vertices.set([-1, -1, 0, 1, -1, 0]);
+    vertices.set([0, 1, 0], 65535 * 3);
+    const mesh = renderer.createMesh({ vertices, indices: [0, 1, 65535] });
+    const material = await renderer.createMaterial({
+      vertexShader: 'attribute vec3 in_POSITION0; void main() { gl_Position = vec4(in_POSITION0, 1.0); }',
+      fragmentShader: 'precision highp float; void main() { gl_FragColor = vec4(1.0); }',
+    });
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    renderer.render([{ mesh, material, objectToWorld: identity, worldToObject: identity, viewProjection: identity,
+      cameraPosition: [0, 0, 0], time: [0, 0, 0, 0] }]);
+    const gl = renderer.gl;
+    const pixel = new Uint8Array(4);
+    gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    renderer.dispose();
+    return { api: renderer.api, pixel: [...pixel] };
+  }, rendererScript());
+  expect(result).toEqual({ api: 'webgl2', pixel: [255, 255, 255, 255] });
 });
