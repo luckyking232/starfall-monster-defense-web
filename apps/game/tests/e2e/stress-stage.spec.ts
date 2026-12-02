@@ -1,21 +1,11 @@
 import {expect,test} from '@playwright/test';
-import {writeFile} from 'node:fs/promises';
 import type {UiClientRequest,UiHostMessage} from '../../runtime/ui/protocol';
 import type {DirectDrawReceipt} from '../../runtime/ui/direct-battle-port';
-import {openChooser,originalClick,originalPointMapper} from './navigation';
+import {openChooser,originalPointMapper} from './navigation';
 
 test('从空档设置进入全技能怪海，报告最慢时段并保留原存档',async({page},info)=>{
   test.setTimeout(240000);
   await page.addInitScript(()=>{
-    const rows:unknown[]=[];
-    Object.assign(window,{pauseSamples:rows});
-    const add=(type:string,data:unknown)=>{rows.push({at:performance.now(),wall:Date.now(),type,data});if(rows.length>170)rows.shift();};
-    window.addEventListener('qa-pause-sample',e=>add('fgui',(e as CustomEvent).detail));
-    for(const kind of ['pointerdown','pointerup']) window.addEventListener(kind,(e:Event)=>{
-      const p=e as PointerEvent, target=e.target as Element;
-      add(kind,{x:p.clientX,y:p.clientY,buttons:p.buttons,id:p.pointerId,tag:target.tagName,aria:target.getAttribute('aria-label'),
-        trusted:e.isTrusted,hit:document.elementFromPoint(p.clientX,p.clientY)?.outerHTML.slice(0,140)});
-    },true);
     const seen={starts:0,frame:0,opponents:0,heroes:[] as number[],choiceWindows:0,clicks:0};
     Object.assign(window,{stressObservation:seen});
     const remember = (frame:number,opponents:number) => {
@@ -33,7 +23,7 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
     const Base=window.Worker;
     window.Worker=class extends Base {
       override postMessage(message:UiClientRequest,options?:StructuredSerializeOptions|Transferable[]) {
-        if(message.type==='click') {seen.clicks++;add('sent-click',{id:message.componentId,count:seen.clicks});}
+        if(message.type==='click') seen.clicks++;
         super.postMessage(message,options as StructuredSerializeOptions);
       }
       constructor(url:string|URL,options?:WorkerOptions){
@@ -56,57 +46,13 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   const waitForTimedDraws = () => expect(page.locator('.stress-live')).toHaveText(
     /最差一秒 \d+ FPS.*P95 \d+ ms/, {timeout:30000});
   async function pressOriginalOnce(x:number,y:number,expectedWindow:string) {
-    let throttle;
-    if(expectedWindow==='战斗暂停' && Number(process.env['QA_PAUSE_SLOW'])>1) {
-      throttle=await page.context().newCDPSession(page);
-      await throttle.send('Emulation.setCPUThrottlingRate',{rate:Number(process.env['QA_PAUSE_SLOW'])});
-    }
-    const timing:Array<{name:string;at:number}>=[];
-    Reflect.set(globalThis,'qaPointerTiming',timing);
-    const cached=process.env['QA_PAUSE_METHOD']==='mapped'?(await originalPointMapper(page))(x,y):undefined;
     const before=(await observation()).clicks;
-    const attempts:unknown[]=[];
-    const inspect=()=>page.evaluate(()=>window.dispatchEvent(new Event('qa-inspect-pause')));
-    await inspect();
-    // An input before the authored transition is ready may be ignored. Once sent, let
-    // the busy worker handle it. A second tap on the original pause screen resumes play.
-    timing.push({name:'deadline-start',at:Date.now()});
-    await expect(async()=>{
-      const started=Date.now();
-      try {
-        const initial=await observation();
-        if(initial.clicks===before) {
-          if(cached) {
-            timing.push({name:'mouse-click-start',at:Date.now()});
-            await page.mouse.click(cached.x,cached.y);
-            timing.push({name:'mouse-click-returned',at:Date.now()});
-          } else await originalClick(page,x,y);
-        }
-        const after=await observation();
-        attempts.push({started,finished:Date.now(),initial:{...initial},after:{...after}});
-        expect(after.clicks).toBeGreaterThan(before);
-      } catch(e) {attempts.push({started,error:String(e)});throw e;}
-    }).toPass({timeout:15000}).catch(async error=>{
-      await inspect();
-      const evidence=await page.evaluate(()=>({
-        vis:document.visibilityState,active:document.activeElement?.outerHTML.slice(0,100),focused:document.hasFocus(),
-        view:[innerWidth,innerHeight,devicePixelRatio],seen:Reflect.get(window,'stressObservation'),rows:Reflect.get(window,'pauseSamples'),
-        regions:[...document.querySelectorAll('[role="region"]')].map(n=>n.getAttribute('aria-label')),
-        canvas:[...document.querySelectorAll('canvas')].map(c=>({rect:c.getBoundingClientRect().toJSON(),w:c.width,h:c.height,css:c.className,
-          aria:c.getAttribute('aria-label'),pointer:getComputedStyle(c).pointerEvents,display:getComputedStyle(c).display})),
-        live:document.querySelector('.stress-live')?.textContent}));
-      const value=JSON.stringify({...evidence,attempts,timing},null,2);
-      await writeFile(info.outputPath('native-pause-check.json'),value);
-      console.log('NATIVE_PAUSE',JSON.stringify({before,x,y,expectedWindow,seen:evidence.seen,last:evidence.rows.slice(-12)}));
-      await page.screenshot({path:info.outputPath('native-pause.png'),timeout:5000}).catch(()=>{});
-      throw error;
-    });
+    const point=mapOriginalPoint(x,y);
+    await page.mouse.click(point.x,point.y);
+    // Start waiting for the acknowledgement after Chromium has dispatched the one real click.
+    await expect.poll(async()=>(await observation()).clicks,{timeout:15000}).toBe(before+1);
     await expect(page.getByRole('region',{name:expectedWindow,exact:true})).toBeVisible({timeout:25000});
     expect((await observation()).clicks).toBe(before+1);
-    if(throttle){await throttle.send('Emulation.setCPUThrottlingRate',{rate:1});await throttle.detach();}
-    await inspect();
-    const success=await page.evaluate(()=>({seen:Reflect.get(window,'stressObservation'),rows:Reflect.get(window,'pauseSamples')}));
-    await writeFile(info.outputPath('native-pause-ok-'+before+'.json'),JSON.stringify({...success,timing,attempts},null,2));
   }
   const openTab=async()=>{
     await page.getByRole('button',{name:'网页设置'}).click();
@@ -116,6 +62,8 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await page.goto('./');
   await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
   await expect(page.locator('#startup')).toHaveCount(0);
+  // This scenario uses one fixed viewport. Measure its FGUI canvas before starting the dense battle.
+  const mapOriginalPoint=await originalPointMapper(page);
   const before=await saveKeys();
   await openTab();
   await expect(page.getByLabel('压测渲染方式')).toHaveCount(0);

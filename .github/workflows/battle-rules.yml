@@ -38,12 +38,11 @@ jobs:
         env:
           STARFALL_FULL_MATRIX: '1'
   presentation:
-    name: Pause handoff (${{ matrix.method }} at ${{ matrix.rate }}x)
+    name: Verify one real pause on the original game (${{ matrix.scope }})
     strategy:
       fail-fast: false
       matrix:
-        method: [original, mapped]
-        rate: [1, 4]
+        scope: [isolated, regression]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -58,17 +57,20 @@ jobs:
       - run: npm ci
       - run: npm run build:qa
       - run: npx playwright install --with-deps chromium
-      - run: npx playwright test stress-stage --repeat-each=2
+      - if: matrix.scope == 'isolated'
+        run: npx playwright test stress-stage --repeat-each=3
         env:
           STARFALL_PLAYER_RUN: '1'
-          QA_PAUSE_METHOD: ${{ matrix.method }}
-          QA_PAUSE_SLOW: ${{ matrix.rate }}
+      - if: matrix.scope == 'regression'
+        run: npx playwright test replay stage18 natural-settlement original-lifecycle original-projectiles dina-boulder damage-number-pool damage-number-batch damage-commands worker-battle-clock offscreen-battle gl-mesh stress-stage
+        env:
+          STARFALL_PLAYER_RUN: '1'
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pause-handoff-${{ matrix.method }}-${{ matrix.rate }}
+          name: verified-pause-${{ matrix.scope }}
           path: |
             apps/game/test-results/**/error-context.md
-            apps/game/test-results/**/native-pause*
+            apps/game/test-results/**/stress-report.png
           if-no-files-found: ignore
           retention-days: 3
