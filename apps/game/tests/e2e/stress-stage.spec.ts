@@ -48,9 +48,16 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   async function pressOriginalOnce(x:number,y:number,expectedWindow:string) {
     const before=(await observation()).clicks;
     const point=mapOriginalPoint(x,y);
-    await page.mouse.click(point.x,point.y);
-    // Start waiting for the acknowledgement after Chromium has dispatched the one real click.
-    await expect.poll(async()=>(await observation()).clicks,{timeout:15000}).toBe(before+1);
+    const tap=()=>page.mouse.click(point.x,point.y);
+    await tap();
+    // Layout and the first input dispatch may take seconds on a software renderer.
+    // A native transition can ignore an early tap. Retry only while no action was sent.
+    if ((await observation()).clicks===before) {
+      await expect(async()=>{
+        if ((await observation()).clicks===before) await tap();
+        expect((await observation()).clicks).toBe(before+1);
+      }).toPass({timeout:15000});
+    }
     await expect(page.getByRole('region',{name:expectedWindow,exact:true})).toBeVisible({timeout:25000});
     expect((await observation()).clicks).toBe(before+1);
   }
