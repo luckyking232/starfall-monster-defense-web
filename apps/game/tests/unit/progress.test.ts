@@ -1,8 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ProgressStore, type EndlessRecord } from '../../src/platform/progress';
 import { MemoryStorage } from '../support/memory-storage';
 
 describe('ProgressStore', () => {
+  it('keeps existing progress and makes independent UUID slots in browsers without randomUUID', () => {
+    const getRandomValues = crypto.getRandomValues.bind(crypto);
+    vi.stubGlobal('crypto', { getRandomValues });
+    try {
+      const store = new ProgressStore(new MemoryStorage());
+      store.commitClear(78000001);
+      const previous = store.listSlots().activeSlotId;
+      const first = store.createSlot('新档');
+      const second = store.createSlot('另一档');
+      for (const id of [first, second]) expect(id).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+      expect(first).not.toBe(second);
+      expect(store.load(previous).clearedStageIds).toEqual([78000001]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('starts empty and commits a natural clear exactly once', () => {
     const storage = new MemoryStorage();
     const store = new ProgressStore(storage);

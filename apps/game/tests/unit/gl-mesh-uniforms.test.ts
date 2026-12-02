@@ -49,7 +49,7 @@ function context(uniforms: (program: number) => typeof inputs = () => inputs,
     getActiveUniform: (program: number, i: number) => uniforms(program)[i],
     getUniformLocation: (program: number, name: string) => ({ program, name }),
     useProgram: (program: number) => { current = program; },
-    uniform1fv: write, uniform4fv: write, uniform2iv: write, uniform1i: write,
+    uniform1fv: write, uniform3fv: write, uniform4fv: write, uniform2iv: write, uniform1i: write,
     bindTexture: (_type: number, texture: unknown) => { binds.push(texture); },
   } as Record<string, unknown>, { get: (target, key: string) => target[key] ?? (() => undefined) });
   const canvas = { getContext: () => gl } as unknown as HTMLCanvasElement;
@@ -122,16 +122,24 @@ test('observes mutable references and overrides while reusing packed typed array
   expect(() => renderer.render([a])).toThrow('unity_MatrixVP contains a non-finite float');
 });
 
-test('reuploads on a restored context using a newly linked program and freshly reflected locations', async () => {
-  const { canvas, writes } = context();
-  const before = new GlMeshRenderer(canvas);
-  before.render([instance(before, await material(before, [1, 0, 1, 1], [0, 1]))]);
+test.each(['webgl', 'webgl2'] as const)('reuploads on restored %s using a newly linked program and freshly reflected locations', async api => {
+  const camera = { name: '_WorldSpaceCameraPos', size: 1, type: GL.FLOAT_VEC3 };
+  const { canvas, writes } = context(() => [...inputs, camera]);
+  const render = async () => {
+    const renderer = new GlMeshRenderer(canvas, false, false, false, api === 'webgl2');
+    expect(renderer.api).toBe(api);
+    const draw = instance(renderer, await material(renderer, [1, 0, 1, 1], [0, 1]));
+    renderer.render([{ ...draw, cameraPosition: [2, 3, -4] }]);
+    return renderer;
+  };
+  const before = await render();
   before.invalidate();
   expect(() => before.beginFrame()).toThrow();
-  const after = new GlMeshRenderer(canvas);
-  after.render([instance(after, await material(after, [1, 0, 1, 1], [0, 1]))]);
+  await render();
   expect(writes.filter(write => write.location.name === '_Tint').map(write => write.location.program)).toEqual([1, 2]);
   expect(writes.filter(write => write.location.name === '_MainTex').map(write => write.location.program)).toEqual([1, 2]);
+  expect(writes.filter(write => write.location.name === camera.name).map(write => [write.location.program, write.value]))
+    .toEqual([[1, [2, 3, -4]], [2, [2, 3, -4]]]);
 });
 
 test('only the linked base uniforms determine scalar inverse consumption', async () => {

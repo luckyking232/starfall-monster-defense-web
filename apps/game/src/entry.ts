@@ -1,3 +1,4 @@
+import './platform/mobile-builtins';
 import { failStartup, showStartup } from './app/startup';
 import { isTestSite } from './platform/channel';
 import { initializePlayerBattleOptions } from './platform/battle-options';

@@ -1,4 +1,6 @@
 import { UI_PRELUDE_LUA } from './prelude';
+import { randomId } from '../../src/platform/random-id';
+import { ensureLuaWorkerWebAssembly, importVerifiedWorkerScript, LUA_WASM_FALLBACK } from '../lua-worker';
 import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from './battle-hurt-display-optimization';
 import { bindDamagePopupWriter, DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
 import { decodeBattleSnapshot } from './battle-snapshot';
@@ -53,6 +55,7 @@ export interface LuaEngineLike {
 
 export interface UiHostIo {
   randomSeed?(): number;
+  prepareLuaWorker?(loadFallback: () => Promise<Uint8Array>): Promise<void>;
   loadBytes(path: string): Promise<Uint8Array>;
   createLuaEngine(vendor: Uint8Array, wasm: Uint8Array): Promise<LuaEngineLike>;
 }
@@ -281,6 +284,7 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 
 function defaultIo(runtimeBase: string): UiHostIo {
   return {
+    prepareLuaWorker: ensureLuaWorkerWebAssembly,
     async loadBytes(path: string): Promise<Uint8Array> {
       const url = new URL(path.slice('assets/'.length), runtimeBase);
       if (url.origin !== new URL(runtimeBase).origin) fail('runtime-origin', 'Runtime must share the app origin');
@@ -295,18 +299,8 @@ function defaultIo(runtimeBase: string): UiHostIo {
     async createLuaEngine(vendor: Uint8Array, wasm: Uint8Array): Promise<LuaEngineLike> {
       const scope = globalThis as {
         wasmoon?: { LuaFactory: new (url: string) => { createEngine(options: object): Promise<LuaEngineLike> } };
-        importScripts?: (...urls: string[]) => void;
       };
-      if (typeof scope.importScripts !== 'function') {
-        fail('io-unavailable', 'classic Worker importScripts is required');
-      }
-      const importScripts = scope.importScripts.bind(scope);
-      const vendorUrl = URL.createObjectURL(new Blob([vendor as BlobPart], { type: 'text/javascript' }));
-      try {
-        importScripts(vendorUrl);
-      } finally {
-        URL.revokeObjectURL(vendorUrl);
-      }
+      importVerifiedWorkerScript(vendor);
       if (!scope.wasmoon) fail('io-unavailable', 'wasmoon vendor did not initialise');
       const wasmUrl = URL.createObjectURL(new Blob([wasm as BlobPart], { type: 'application/wasm' }));
       try {
@@ -342,7 +336,7 @@ function allowStagePractice(source: string): string {
 
 export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUiHost {
   const io = options.io ?? defaultIo(options.runtimeBase);
-  const session = crypto.randomUUID();
+  const session = randomId();
   const startedWallClock = Date.now();
   const cleared = new Set<number>();
   const assisted = new Set<number>();
@@ -1532,6 +1526,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     if (runtimeManifest.schema !== 'starfall.monster-defense.runtime-input/1') {
       fail('runtime-manifest', 'unexpected runtime manifest schema');
     }
+    await io.prepareLuaWorker?.(() => loadVerified(`assets/runtime/${LUA_WASM_FALLBACK}`,
+      runtimeManifest.files[LUA_WASM_FALLBACK]?.sha256));
     entryPoint = uiManifest.entryPoint;
     if (!WINDOW_DEFS[entryPoint]) fail('ui-manifest', `entry point ${entryPoint} is not a registered window`);
 

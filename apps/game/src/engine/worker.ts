@@ -1,3 +1,5 @@
+import { ensureLuaWorkerWebAssembly, importVerifiedWorkerScript, LUA_WASM_FALLBACK } from '../../runtime/lua-worker';
+
 const RULES_PROTOCOL = 'starfall.monster-defense.rules/1';
 const RULES_VERSION = '134395529309427262';
 const RULES_FPS = 30;
@@ -57,7 +59,6 @@ const scope = self as unknown as {
   location: Location;
   wasmoon: { LuaFactory: new (url: string) => RuntimeSources['factory'] };
   decodeStage1Snapshot(raw: string): import('./protocol').RuleState;
-  importScripts(...urls: string[]): void;
   crypto: Crypto;
   postMessage(message: unknown): void;
   onmessage: ((event: MessageEvent) => void) | null;
@@ -109,12 +110,8 @@ async function runtimeManifest(): Promise<RuntimeManifest> {
 
 const text = async (path: string) => new TextDecoder('utf-8', { fatal: true }).decode(await runtimeFile(path));
 const json = async (path: string) => JSON.parse(await text(path));
-function runVerifiedJS(bytes: Uint8Array): void {
-  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'text/javascript' }));
-  try { scope.importScripts(url); } finally { URL.revokeObjectURL(url); }
-}
-
 async function loadSources(): Promise<RuntimeSources> {
+  await ensureLuaWorkerWebAssembly(() => runtimeFile(LUA_WASM_FALLBACK));
   const [vendor, wasm, codec, spawn, prefixBridge, choice, choiceHelpers, engine, driver, controls, extraLua] = await Promise.all([
     runtimeFile('core-worker/inputs/vendor/index.js'),
     runtimeFile('core-worker/inputs/vendor/glue.wasm'),
@@ -128,8 +125,8 @@ async function loadSources(): Promise<RuntimeSources> {
     text('browser-stage1/transport-controls.lua'),
     text('summon-evidence/headless-extension.lua'),
   ]);
-  runVerifiedJS(vendor);
-  runVerifiedJS(codec);
+  importVerifiedWorkerScript(vendor);
+  importVerifiedWorkerScript(codec);
   if (typeof scope.decodeStage1Snapshot !== 'function') fail('runtime-codec', 'Snapshot decoder missing');
   const wasmUrl = URL.createObjectURL(new Blob([wasm as BlobPart], { type: 'application/wasm' }));
   try {

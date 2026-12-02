@@ -1,4 +1,5 @@
 import { RULES_PROTOCOL, type RuleReply, type RngInput } from './protocol';
+import { randomId } from '../platform/random-id';
 
 interface Pending {
   resolve: (value: any) => void;
@@ -51,7 +52,7 @@ export class RulesClient {
   }
 
   async start(stageId: number, rng: RngInput): Promise<RuleReply> {
-    this.runId = crypto.randomUUID();
+    this.runId = randomId();
     return this.request('init', { stageId, tape: [...rng.tape], globalRngSeeds: [...rng.globalRngSeeds] });
   }
 
