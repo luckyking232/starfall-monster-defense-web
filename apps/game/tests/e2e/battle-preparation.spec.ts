@@ -103,6 +103,34 @@ test('选关预载音乐，慢请求期间显示原过场，开战前音乐已�
   await page.addInitScript(() => {
     const observed = { frame:0, musicStarts:0, decodedMusic:0, decodedAtFirstFrame:0 };
     Object.assign(window,{ battlePreparation:observed });
+    // Reproduce mobile reflection that lists an unused camera uniform without a location.
+    const gl = WebGLRenderingContext.prototype;
+    const ghostCamera = new WeakSet<WebGLProgram>();
+    const camera = '_WorldSpaceCameraPos';
+    const link = gl.linkProgram;
+    gl.linkProgram = function (program) {
+      link.call(this, program);
+      const shaders = this.getAttachedShaders(program) ?? [];
+      const uses = (kind: number, name: string) => shaders.some(shader =>
+        this.getShaderParameter(shader, this.SHADER_TYPE) === kind && this.getShaderSource(shader)?.includes(name));
+      if (uses(this.VERTEX_SHADER, camera) && !uses(this.FRAGMENT_SHADER, 'vs_TEXCOORD8')) ghostCamera.add(program);
+    };
+    const programParameter = gl.getProgramParameter;
+    gl.getProgramParameter = function (program, parameter) {
+      const value = programParameter.call(this, program, parameter);
+      return parameter === this.ACTIVE_UNIFORMS && ghostCamera.has(program) ? Number(value) + 1 : value;
+    };
+    const uniform = gl.getActiveUniform;
+    gl.getActiveUniform = function (program, index) {
+      if (ghostCamera.has(program) && index === programParameter.call(this, program, this.ACTIVE_UNIFORMS)) {
+        return { name: camera, size: 1, type: this.FLOAT_VEC3 };
+      }
+      return uniform.call(this, program, index);
+    };
+    const location = gl.getUniformLocation;
+    gl.getUniformLocation = function (program, name) {
+      return name === camera && ghostCamera.has(program) ? null : location.call(this, program, name);
+    };
     const rememberFrame = (frame:number) => {
       if (frame <= 0) return;
       if (!observed.frame) observed.decodedAtFirstFrame = observed.decodedMusic;

@@ -21,6 +21,11 @@ interface DirectOwnerBinding {
   detach(): void;
 }
 
+interface ActiveDirectBinding {
+  binding: DirectOwnerBinding;
+  fallback?: Promise<void>;
+}
+
 export interface Battlefield {
   readonly asynchronous?: boolean;
   setEconomy(enabled: boolean): void;
@@ -65,13 +70,15 @@ class OffscreenBattlefield implements Battlefield {
   private readonly canvas = document.createElement('canvas');
   private readonly channel: BattleRenderChannel;
   private readonly transport: Transport;
+  private fallenBack = false;
   private fallback: NativeBattlefield | undefined;
-  private fallbackLoad: Promise<void> | undefined;
+  private fallbackLoad: {stage: number | undefined; promise: Promise<void>} | undefined;
+  private preparing = 0;
   private prefetchedStage: number | undefined;
   private stage: number | undefined;
   private economy = false;
   private disposed = false;
-  private direct: DirectOwnerBinding | undefined;
+  private direct: ActiveDirectBinding | undefined;
 
   constructor(private readonly parent: HTMLElement, owner: RenderOwner, batchEffects: boolean,
     private readonly callbacks: BattlefieldCallbacks) {
@@ -121,51 +128,59 @@ class OffscreenBattlefield implements Battlefield {
     if (this.disposed) return;
     if (this.fallback) return this.fallback.prefetchStage(stageId);
     this.prefetchedStage = stageId;
-    this.channel.prefetchStage(stageId);
+    if (!this.fallenBack) this.channel.prefetchStage(stageId);
   }
 
-  async prepareStage(stageId: number): Promise<void> {
+  prepareStage(stageId: number): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     this.prefetchedStage = undefined;
     this.stage = stageId;
-    if (this.fallback) {
-      await this.fallbackLoad;
-      if (this.stage === stageId && !this.disposed) await this.fallback.prepareStage(stageId);
-      return;
-    }
-    try {
-      const batching = await this.channel.prepareStage(stageId);
+    if (this.fallenBack) return this.trackPreparation(this.prepareFallback(stageId));
+    const preparation = this.channel.prepareStage(stageId).then(batching => {
       if (stageId === this.stage) this.canvas.dataset['effectBatching'] = batching;
-    } catch (reason) { await this.recover(reason); }
+    }, reason => this.recover(reason));
+    return this.trackPreparation(preparation);
   }
 
-  async bindDirect(binding: DirectOwnerBinding): Promise<void> {
-    if (this.disposed || this.fallback || this.stage !== binding.key.stageId) return;
+  bindDirect(binding: DirectOwnerBinding): Promise<void> {
+    if (this.disposed || this.stage !== binding.key.stageId) return Promise.resolve();
+    return this.trackPreparation(this.attachDirect(binding));
+  }
+
+  private trackPreparation(preparation: Promise<void>): Promise<void> {
+    this.preparing++;
+    return preparation.finally(() => { this.preparing--; });
+  }
+
+  private async attachDirect(binding: DirectOwnerBinding): Promise<void> {
+    if (this.fallenBack) return this.fallbackLoad?.promise;
     this.stopDirect();
-    this.direct = binding;
+    const direct: ActiveDirectBinding = {binding};
+    this.direct = direct;
     const { port1, port2 } = new MessageChannel();
     try {
       this.transport.postMessage({ kind:'direct-port', key:binding.key, measured:binding.measured, port:port2 }, [port2]);
-      if (!await binding.attach(port1) && this.direct === binding) void this.recover(new Error('Direct source connection unavailable'));
+      if (!await binding.attach(port1) && this.direct === direct) void this.recover(new Error('Direct source connection unavailable'));
     } catch {
       port1.close();
       port2.close();
-      if (this.direct === binding) void this.recover(new Error('Could not transfer the direct source port'));
+      if (this.direct === direct) void this.recover(new Error('Could not transfer the direct source port'));
     }
-    await this.fallbackLoad;
+    await direct.fallback;
   }
 
   disableDirect(key: DirectBattleKey): void {
-    if (this.direct && sameDirectBattle(this.direct.key, key)) void this.recover(new Error('Direct source connection failed'));
+    if (this.direct && sameDirectBattle(this.direct.binding.key, key)) void this.recover(new Error('Direct source connection failed'));
   }
 
   suspendDirect(suspended: boolean): void {
     if (!this.direct || this.fallback) return;
-    try { this.transport.postMessage({kind:'direct-suspend',key:this.direct.key,suspended}); }
+    try { this.transport.postMessage({kind:'direct-suspend',key:this.direct.binding.key,suspended}); }
     catch (reason) { void this.recover(reason); }
   }
 
   private stopDirect(): void {
-    const binding = this.direct;
+    const binding = this.direct?.binding;
     this.direct = undefined;
     if (!binding) return;
     binding.detach();
@@ -194,6 +209,7 @@ class OffscreenBattlefield implements Battlefield {
     this.stopDirect();
     this.prefetchedStage = undefined;
     this.stage = undefined;
+    this.fallbackLoad = undefined;
     if (this.fallback) this.fallback.reset();
     else this.channel.reset();
   }
@@ -201,6 +217,7 @@ class OffscreenBattlefield implements Battlefield {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.fallbackLoad = undefined;
     this.stopDirect();
     this.channel.close();
     this.transport.close();
@@ -209,9 +226,9 @@ class OffscreenBattlefield implements Battlefield {
   }
 
   private readonly receive = (reply: BattleRenderReply) => {
-    if (this.disposed || this.fallback) return;
+    if (this.disposed || this.fallenBack) return;
     if (reply.kind === 'direct-drawn') {
-      if (this.direct && sameDirectBattle(this.direct.key, reply.receipt.key)) {
+      if (this.direct && sameDirectBattle(this.direct.binding.key, reply.receipt.key)) {
         this.canvas.dataset['worldLink'] = 'direct';
         this.canvas.dataset['worldTransport'] = 'compact';
         this.callbacks.renderedDirect?.(reply.receipt);
@@ -227,18 +244,53 @@ class OffscreenBattlefield implements Battlefield {
   };
 
   private recover(reason: unknown): Promise<void> | undefined {
-    if (this.disposed || this.fallback) return this.fallbackLoad;
-    this.stopDirect();
-    this.channel.close(reason instanceof Error ? reason : new Error(String(reason)));
-    this.transport.close();
-    const world = this.fallback = new NativeBattlefield(this.parent, true, this.callbacks);
-    world.setEconomy(this.economy);
-    const stage = this.stage;
-    if (stage === undefined && this.prefetchedStage !== undefined) void world.prefetchStage(this.prefetchedStage).catch(() => {});
-    this.fallbackLoad = (stage === undefined ? Promise.resolve() : world.prepareStage(stage)).then(() => {
-      if (!this.disposed && this.stage === stage) this.callbacks.restored();
-    }, this.callbacks.fail);
-    return this.fallbackLoad;
+    if (this.disposed || this.fallenBack) return this.fallbackLoad?.promise;
+    this.fallenBack = true;
+    const load = this.prepareFallback(this.stage, reason instanceof Error ? reason : new Error(String(reason)));
+    if (this.direct) this.direct.fallback = load;
+    void load.catch(() => {});
+    return load;
+  }
+
+  private readonly reportUnobservedFailure = (error: unknown) => {
+    if (!this.disposed && this.stage !== undefined && !this.preparing) this.callbacks.fail(error);
+  };
+
+  private prepareFallback(stage: number | undefined, transportError?: Error): Promise<void> {
+    const active = this.fallbackLoad;
+    if (active && active.stage === stage) return active.promise;
+    const current = () => !this.disposed && this.fallbackLoad?.promise === load;
+    const load = Promise.resolve().then(async () => {
+      if (this.disposed) return;
+      if (transportError) {
+        this.channel.close(transportError);
+        try { this.stopDirect(); }
+        finally { this.transport.close(); }
+      }
+      if (!current()) return;
+      const world = this.fallback ??= new NativeBattlefield(this.parent, true, {...this.callbacks, fail: this.reportUnobservedFailure});
+      try { await world.ready; }
+      catch (error) {
+        if (this.fallback === world) {
+          this.fallback = undefined;
+          if (!this.disposed) world.dispose();
+        }
+        throw error;
+      }
+      if (!current()) return;
+      world.setEconomy(this.economy);
+      if (stage !== undefined) await world.prepareStage(stage);
+      else if (this.prefetchedStage !== undefined) void world.prefetchStage(this.prefetchedStage).catch(() => {});
+      if (current()) this.callbacks.restored();
+    }).catch(error => {
+      // A preparation tracking this promise owns the retry UI.
+      if (transportError && current()) this.reportUnobservedFailure(error);
+      throw error;
+    }).finally(() => {
+      if (this.fallbackLoad?.promise === load) this.fallbackLoad = undefined;
+    });
+    this.fallbackLoad = {stage, promise:load};
+    return load;
   }
 }
 

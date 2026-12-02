@@ -66,6 +66,7 @@ export async function playerAssets(qa: boolean): Promise<{ directory: string; pl
   };
   // The rules-only browser and replay harness get their assets in the QA build.
   const playerRuntimeFiles = Object.fromEntries(Object.entries(runtimeManifest.files).filter(([path]) =>
+    path.startsWith('compat/') ||
     /^core-worker\/(?:inputs\/(?:lua\/|vendor\/(?:index\.js|glue\.wasm)$)|combat-prefix\/inputs\/(?!native-prefabs\.lua$)|skill-choice\/inputs\/choice-original-helpers\.lua$)/.test(path)));
   const runtimeInputs = Object.keys(playerRuntimeFiles).map(path => `runtime/${path}`);
   const wordInputs = [...uiInputs, ...runtimeInputs.filter(path => path.endsWith('.lua'))];

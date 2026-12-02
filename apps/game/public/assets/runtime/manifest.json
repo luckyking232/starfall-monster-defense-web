@@ -2,7 +2,7 @@
   "schema": "starfall.monster-defense.runtime-input/1",
   "gameResourceVersion": "134395529309427262",
   "releaseSha256": "eafe33cfa6cc380e11388b297e585c4086e6bb3cc67ca70312c386639a5e5e9b",
-  "fileCount": 39,
+  "fileCount": 42,
   "files": {
     "core-worker/inputs/vendor/index.js": {
       "bytes": 151652,
@@ -198,6 +198,21 @@
       "bytes": 410,
       "sha256": "457b433d3b663992f91c0275c32b92e3e0c0a0c15fea487daa523efac6a34038",
       "provenance": "audited-compatibility-source"
+    },
+    "compat/polywasm.worker.js": {
+      "bytes": 32536,
+      "sha256": "f1f4aaa55d029905913fa98d24dfc349a6f9f3029a49cb2f818f9fac9cff5b83",
+      "provenance": "audited-browser-compatibility"
+    },
+    "compat/polywasm.MIT.txt": {
+      "bytes": 1056,
+      "sha256": "1543171ed5a2ff2868d52d52f2b9ddcc6c0931117ead26b769cdd610d934006d",
+      "provenance": "audited-browser-compatibility"
+    },
+    "compat/polywasm.provenance.json": {
+      "bytes": 958,
+      "sha256": "819766bc77380a89cadc95a2b45efb97c50bf4fa15ddf0bfa1b199536cdbca11",
+      "provenance": "audited-browser-compatibility"
     }
   },
   "cardAttributeAndMathUtil": {

@@ -1,0 +1,18 @@
+{
+  "name": "polywasm",
+  "version": "0.2.0",
+  "license": "MIT",
+  "source": "https://github.com/evanw/polywasm/tree/c2b3a7430e29f5cecfd2001cfbd234e4c5dd154e",
+  "registryTarball": "https://registry.npmjs.org/polywasm/-/polywasm-0.2.0.tgz",
+  "integrity": "sha512-13Lg5S4fkF6onHsIeITWBnrPYhPe6iqdZCGJ8K+RAlL3qvGptPuWR4aQtULmbkGW2/XzXxWoHKlWsYRAvfcLnA==",
+  "upstreamFiles": {
+    "index.min.js": "6d32f38eb70c61fc48ffc5b7642ea50497452e7e007253efe3ddeb5fb58a5ab8",
+    "LICENSE.md": "1543171ed5a2ff2868d52d52f2b9ddcc6c0931117ead26b769cdd610d934006d"
+  },
+  "preparation": "scripts/prepare_polywasm.mjs",
+  "compatibilityChanges": [
+    "Default Table.grow's omitted funcref initializer to null as in native WebAssembly.",
+    "Throw TypeError for an invalid function table value so Emscripten supplies its typed JS callback wrapper.",
+    "Install the API in the classic Worker and supply the RuntimeError constructor Wasmoon uses to report an abort."
+  ]
+}

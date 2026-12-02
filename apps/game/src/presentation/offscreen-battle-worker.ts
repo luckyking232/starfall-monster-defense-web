@@ -1,3 +1,4 @@
+import '../platform/mobile-builtins';
 import { setWorkerAssetBase } from '../platform/assets';
 import { createOffscreenBattleOwner } from './offscreen-battle-owner';
 import type { BattleRenderReply, BattleRenderRequest } from './offscreen-battle-channel';

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
-import { stripUnusedEffectNormal } from '../../src/presentation/effect-shader';
+import { stripUnusedEffectLightingInputs, stripUnusedEffectNormal } from '../../src/presentation/effect-shader';
 
 const declaration = 'varying highp vec3 vs_TEXCOORD7;';
 const writes = [
@@ -13,6 +13,14 @@ const stage = 'void main()\n{\n    gl_Position = vec4(0.0);\n';
 const vertex = before + declaration + '\n' + stage + writes.join('\n') + '\n}\n';
 const fragment = '#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n' +
   '#define SV_Target0 gl_FragData[0]\nvoid main() { SV_Target0 = vec4(1.0); }\n';
+const {shaders, materials} = JSON.parse(readFileSync(new URL('../../public/assets/effects/mesh-effects.json', import.meta.url), 'utf8')) as {
+  shaders: Record<string, { vertex: string; fragment: string }>;
+  materials: Record<string, { name: string; shader: string }>;
+};
+
+function shaderForMaterial(name: string) {
+  return shaders[Object.values(materials).find(material => material.name === name)!.shader]!;
+}
 
 test('removes only the four original dead normal lines from the submitted vertex source', () => {
   expect(stripUnusedEffectNormal(vertex, fragment)).toBe(before + '\n' + stage + '\n\n\n}\n');
@@ -33,8 +41,6 @@ test.each([
 });
 
 test('classifies the frozen authored asset catalog without editing it', () => {
-  const {shaders} = JSON.parse(readFileSync(new URL('../../public/assets/effects/mesh-effects.json', import.meta.url), 'utf8')) as
-    { shaders: Record<string, { vertex: string; fragment: string }> };
   const normalLines = new Set([declaration, ...writes]);
   const changes = Object.entries(shaders).flatMap(([name, {vertex, fragment}]) => {
     const translated = stripUnusedEffectNormal(vertex, fragment);
@@ -46,4 +52,36 @@ test('classifies the frozen authored asset catalog without editing it', () => {
     '-4015514059479912215_161', '-4015514059479912215_446', '-4015514059479912215_602',
     ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(index => '4117413565167889535_' + index),
   ].sort());
+});
+
+const deadLightingLines = new Set([
+  'uniform \tvec3 _WorldSpaceCameraPos;',
+  'varying highp vec3 vs_TEXCOORD8;',
+  'vs_TEXCOORD8.xyz = (-u_xlat0.xyz) + _WorldSpaceCameraPos.xyz;',
+  'uniform \tvec4 _WorldSpaceLightPos0;',
+  'varying highp vec3 vs_TEXCOORD6;',
+  'vs_TEXCOORD6.xyz = (-u_xlat0.xyz) * _WorldSpaceLightPos0.www + _WorldSpaceLightPos0.xyz;',
+]);
+
+test.each(['loading_cube_edge', 'loading_word', 'MiniGame022_bullet1_lizi', 'MiniGame022_bullet2_shuibo'])
+('removes only unconsumed camera and light inputs from %s', name => {
+  const {vertex, fragment} = shaderForMaterial(name);
+  const compat = stripUnusedEffectLightingInputs(vertex, fragment);
+  expect(compat).toBe(vertex.split('\n').map(line => deadLightingLines.has(line.trim()) ? '' : line).join('\n'));
+  expect(compat).not.toMatch(/\b(?:_WorldSpaceCameraPos|_WorldSpaceLightPos0|vs_TEXCOORD[68])\b/);
+});
+
+test('preserves the camera direction and normal read by the original explosion fragment', () => {
+  const {vertex, fragment} = shaderForMaterial('MiniGame022_liedixiya_boomnoise');
+  const compat = stripUnusedEffectLightingInputs(vertex, fragment);
+  expect(compat.split('\n').filter(line => /\b(?:_WorldSpaceCameraPos|vs_TEXCOORD[78])\b/.test(line)))
+    .toEqual(vertex.split('\n').filter(line => /\b(?:_WorldSpaceCameraPos|vs_TEXCOORD[78])\b/.test(line)));
+  expect(compat).not.toContain('_WorldSpaceLightPos0');
+});
+
+test('leaves the camera input alone when other expressions read it', () => {
+  const {vertex, fragment} = shaderForMaterial('loading_word');
+  const extraRead = vertex.replace('    return;', '    gl_Position.xyz += _WorldSpaceCameraPos;\n    return;');
+  expect(stripUnusedEffectLightingInputs(extraRead, fragment)).toContain('gl_Position.xyz += _WorldSpaceCameraPos;');
+  expect(stripUnusedEffectLightingInputs(extraRead, fragment)).toContain('uniform \tvec3 _WorldSpaceCameraPos;');
 });

@@ -5,6 +5,24 @@ const normalLines = [
   'vs_TEXCOORD7.y = dot(in_NORMAL0.xyz, hlslcc_mtx4x4unity_WorldToObject[1].xyz);',
   'vs_TEXCOORD7.z = dot(in_NORMAL0.xyz, hlslcc_mtx4x4unity_WorldToObject[2].xyz);',
 ];
+const lightingInputs = [
+  {
+    symbols: /\b(?:_WorldSpaceCameraPos|vs_TEXCOORD8)\b/,
+    lines: [
+      'uniform \tvec3 _WorldSpaceCameraPos;',
+      'varying highp vec3 vs_TEXCOORD8;',
+      'vs_TEXCOORD8.xyz = (-u_xlat0.xyz) + _WorldSpaceCameraPos.xyz;',
+    ],
+  },
+  {
+    symbols: /\b(?:_WorldSpaceLightPos0|vs_TEXCOORD6)\b/,
+    lines: [
+      'uniform \tvec4 _WorldSpaceLightPos0;',
+      'varying highp vec3 vs_TEXCOORD6;',
+      'vs_TEXCOORD6.xyz = (-u_xlat0.xyz) * _WorldSpaceLightPos0.www + _WorldSpaceLightPos0.xyz;',
+    ],
+  },
+];
 const vertexDirectives = new Set(['#version 100']);
 const fragmentDirectives = new Set([
   '#version 100', '#ifdef GL_FRAGMENT_PRECISION_HIGH', '#else', '#endif', '#define SV_Target0 gl_FragData[0]',
@@ -18,18 +36,33 @@ function authoredSyntax(source: string, directives: ReadonlySet<string>): boolea
   });
 }
 
+function removeUnusedLines(lines: string[], symbols: RegExp, expected: readonly string[]): boolean {
+  const matches: number[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!symbols.test(line)) continue;
+    if (line.trim() !== expected[matches.length]) return false;
+    matches.push(index);
+  }
+  if (matches.length !== expected.length) return false;
+  // Keep original line positions for driver diagnostics.
+  for (const index of matches) lines[index] = lines[index]!.endsWith('\r') ? '\r' : '';
+  return true;
+}
+
+export function stripUnusedEffectLightingInputs(vertex: string, fragment: string): string {
+  if (!authoredSyntax(vertex, vertexDirectives) || !authoredSyntax(fragment, fragmentDirectives)) return vertex;
+  const lines = vertex.split('\n');
+  let changed = false;
+  for (const { symbols, lines: expected } of lightingInputs) {
+    // Some mobile drivers report uniforms for these unused varyings with no bindable location.
+    if (!symbols.test(fragment) && removeUnusedLines(lines, symbols, expected)) changed = true;
+  }
+  return changed ? lines.join('\n') : vertex;
+}
+
 /** This effect draw links vertex and fragment stages without transform feedback. */
 export function stripUnusedEffectNormal(vertex: string, fragment: string): string {
   if (normalVarying.test(fragment) || !authoredSyntax(vertex, vertexDirectives) || !authoredSyntax(fragment, fragmentDirectives)) return vertex;
   const lines = vertex.split('\n');
-  let removed = 0;
-  for (const [index, line] of lines.entries()) {
-    const text = line.trim();
-    if (!normalVarying.test(text)) continue;
-    if (text !== normalLines[removed]) return vertex;
-    // Keep original line positions for driver diagnostics.
-    lines[index] = line.endsWith('\r') ? '\r' : '';
-    removed++;
-  }
-  return removed === normalLines.length ? lines.join('\n') : vertex;
+  return removeUnusedLines(lines, normalVarying, normalLines) ? lines.join('\n') : vertex;
 }

@@ -52,7 +52,15 @@ body[data-map=map3] { --margin-art:url('./margin-map3.webp'); }
 .startup-track progress { flex:1; height:12px; accent-color:#d3b477; }
 #startup-percent { min-width:4ch; text-align:right; font-variant-numeric:tabular-nums; }
 #startup small { color:#c4b9a7; }
-#startup-retry { margin:12px 0 0; padding:6px 18px; }
+#startup-retry {
+  margin:12px 0 0;
+  padding:6px 18px;
+  color:#ffebbf;
+  background:#392e25;
+  border:1px solid #ad9261;
+  border-radius:3px;
+  cursor:pointer;
+}
 #startup-retry:not([hidden]) {display:block;}
 
 button {

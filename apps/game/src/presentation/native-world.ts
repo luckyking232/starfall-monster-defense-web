@@ -104,7 +104,7 @@ function loadStage(stageId: number, offscreen: boolean, retryPending = false): P
 
 export class NativeBattlefield {
   private readonly effectSlots: ReturnType<MeshProjectiles['layers']> = [];
-  private readonly ready: Promise<void>;
+  readonly ready: Promise<void>;
   private readonly batchEffects: boolean;
   private canvas!: HTMLCanvasElement | OffscreenCanvas;
   private context: CanvasRenderingContext2D | undefined;

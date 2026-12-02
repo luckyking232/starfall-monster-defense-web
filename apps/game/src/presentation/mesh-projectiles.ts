@@ -1,6 +1,6 @@
 import { GlMeshRenderer, loadBattleImage, type BattleImage, type GlMeshTexture } from './gl-mesh';
 import { GlContextLost, GlContextRecovery } from './gl-context';
-import { stripUnusedEffectNormal } from './effect-shader';
+import { stripUnusedEffectLightingInputs, stripUnusedEffectNormal } from './effect-shader';
 import type { NativeModel } from './native-world';
 import type { Point3 } from './orthographic';
 import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample, type ParticleSpawnCache } from './particle-sampling';
@@ -369,8 +369,9 @@ export class MeshProjectiles {
       const [src, dst] = material.blend;
       if (dst === 1) additive.add(key);
       const cull = material.cull === 1 ? 'front' : material.cull === 2 ? 'back' : undefined;
+      const vertex = stripUnusedEffectLightingInputs(program.vertex, program.fragment);
       const ready = await renderer.createMaterial({
-        vertexShader: this.omitUnusedEffectInverse ? stripUnusedEffectNormal(program.vertex, program.fragment) : program.vertex,
+        vertexShader: this.omitUnusedEffectInverse ? stripUnusedEffectNormal(vertex, program.fragment) : vertex,
         fragmentShader: program.fragment, textures: materialTextures(catalog, key),
         uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
           _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
