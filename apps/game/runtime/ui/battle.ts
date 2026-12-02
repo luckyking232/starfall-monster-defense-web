@@ -519,7 +519,7 @@ local function collectWorld(advancedDisplay)
       local useJournal=advancedDisplay and not boundarySnapshot and lastFullFrame~=nil and frame>lastFullFrame
       lastFullFrame,boundarySnapshot=frame,false
       if useJournal then
-        local batch=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,0)
+        local batch=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,0,true)
         __WebPackedBattleState=encodeSourcePose(batch,BATTLE_CONFIG_ENUM.FIXED_FPS,true)
         return 'packed-journal'
       end
@@ -547,7 +547,7 @@ end
 local function collectIntermediatePose(seconds,sourcePositions)
   local scene,control,data=MiniGameBattleScene,MiniGameBattleControl,MiniGameBattleData
   if encodeSourcePose then
-    local batch=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,seconds)
+    local batch=poseJournal.capture(data,scene,control,MiniGameBattleBackground.model,seconds,true)
     __WebPackedBattleState=encodeSourcePose(batch,BATTLE_CONFIG_ENUM.FIXED_FPS)
     return
   end

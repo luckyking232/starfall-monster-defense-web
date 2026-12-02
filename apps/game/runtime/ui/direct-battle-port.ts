@@ -391,7 +391,12 @@ export class DirectBattleSink {
     if (!this.latest || this.retired || this.suspended || this.contextLost) return;
     const { state, metadata, receivedAt } = this.latest;
     if (!restoring && metadata.id <= this.lastPaintedId) return;
-    const events = this.history.filter(event => (restoring || event.sequence > this.drawnThrough) && event.sequence <= metadata.visualSequence);
+    // append enforces contiguous sequences. A failed draw keeps its watermark,
+    // and restoration must also replay the already drawn part of the history.
+    const firstSequence = this.history[0]?.sequence ?? this.visualThrough + 1;
+    const from = restoring ? 0 : Math.max(0, this.drawnThrough + 1 - firstSequence);
+    const through = Math.max(0, metadata.visualSequence + 1 - firstSequence);
+    const events = this.history.slice(from, through);
     const drawStartedAt = performance.timeOrigin + performance.now();
     const at = this.draw(state, events, metadata.submitId);
     if (at === undefined) return;

@@ -103,6 +103,7 @@ function loadStage(stageId: number, offscreen: boolean, retryPending = false): P
 }
 
 export class NativeBattlefield {
+  private readonly effectSlots: ReturnType<MeshProjectiles['layers']> = [];
   private readonly ready: Promise<void>;
   private readonly batchEffects: boolean;
   private canvas!: HTMLCanvasElement | OffscreenCanvas;
@@ -212,7 +213,7 @@ export class NativeBattlefield {
       }
       this.effects = new MeshProjectiles(canvas.width, canvas.height, 'battle', this.callbacks,
         merged ? canvas : undefined, merged && this.batchEffects, merged && this.preferWebGL2, merged && this.shareParticleAges,
-        merged && this.omitUnusedEffectInverse);
+        merged && this.omitUnusedEffectInverse, !this.surface || !merged);
       if (isDomCanvas(canvas)) this.parent?.replaceChildren(canvas);
     } catch (error) {
       this.disposeGraphics();
@@ -276,7 +277,7 @@ export class NativeBattlefield {
     if (state.bullets) models.push(...state.bullets);
     if (state.effects) models.push(...state.effects);
     for (let index = units; index < models.length; index++) this.sample(models[index]!, commands);
-    const layers = effects.layers(models, state.fixedFrame / 30);
+    const layers = effects.layers(models, state.fixedFrame / 30, this.effectSlots);
     if (sprites) {
       effects.renderer.beginFrame();
       visitWorldLayers(commands, layers, (start, end) => sprites.draw(commands, start, end),
@@ -298,6 +299,7 @@ export class NativeBattlefield {
       catch (error) { if (!this.effects.recoverFrom(error)) throw error; }
     }
     this.effects?.clearStage();
+    this.effectSlots.length = 0;
     this.map = undefined;
     this.mapCommands.length = this.commands.length = this.models.length = 0;
   }
@@ -311,6 +313,7 @@ export class NativeBattlefield {
   }
 
   private disposeGraphics(): void {
+    this.effectSlots.length = 0;
     // A replaced context cannot delete handles from the previous generation.
     if (this.effects && this.spriteRenderer === this.effects.renderer && this.effects.drawable) this.sprites?.dispose();
     this.sprites = undefined;

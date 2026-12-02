@@ -280,6 +280,38 @@ test('the render owner decodes all SJP1 and trail dependencies before one real s
   expect(receipts).toMatchObject([{frame:3,submitId:3,at:110,drawSequence:1}]);
 });
 
+test('ordinary draws inspect only new visual events while a restore replays the retained prefix', () => {
+  let retainedReads = 0;
+  let paint: (() => void) | undefined;
+  const draws: [number, number[]][] = [];
+  const sink = new DirectBattleSink(key, () => {}, (state, events) => {
+    draws.push([state.fixedFrame, events.map(event => event.sequence)]);
+    return 100;
+  }, () => {}, callback => { paint = callback; return () => { paint = undefined; }; });
+  sink.receive({kind:'connect',key,visualBase:50});
+  sink.receive({kind:'visuals',key,events:Array.from({length:100},(_,index) => ({
+    get sequence() { retainedReads++; return 51 + index; },
+    frame:1 + index,kind:'trail-frame',models:[],
+  }))});
+  sink.receive({kind:'pose',key,pose:{...pose(1),frame:100,packet:nativeFrame(100),visualSequence:150}});
+  paint!();
+  retainedReads = 0;
+  sink.receive({kind:'visuals',key,events:[
+    {kind:'trail-frame',frame:101,sequence:151,models:[]},
+    {kind:'effect-begin',frame:102,sequence:152,instance:7},
+    {kind:'trail-frame',frame:103,sequence:153,models:[]},
+    {kind:'effect-end',frame:104,sequence:154,instance:7},
+  ]});
+  sink.receive({kind:'pose',key,pose:{...pose(2),frame:101,packet:nativeFrame(101),visualSequence:151}});
+  sink.receive({kind:'pose',key,pose:{...pose(3),frame:103,packet:nativeFrame(103),visualSequence:153}});
+  paint!();
+  expect(draws.at(-1)).toEqual([103,[151,152,153]]);
+  expect(retainedReads).toBeLessThanOrEqual(1);
+  sink.restore();
+  paint!();
+  expect(draws.at(-1)).toEqual([103,Array.from({length:103},(_,index) => 51 + index)]);
+});
+
 test('the recovery tape retains a complete reset before the required 150 native step history', () => {
   const tape = new DirectVisualTape();
   for(let frame=1;frame<=302;frame++) {

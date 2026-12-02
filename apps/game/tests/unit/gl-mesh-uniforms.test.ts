@@ -162,3 +162,14 @@ test('the reflected inverse requirement includes linked instancing and scalar fa
     expect(handle.needsWorldToObject).toBe(expected);
   }
 });
+test('configures the drawing buffer according to whether the caller needs WebGL readback after composition', () => {
+  const options: WebGLContextAttributes[] = [];
+  const canvas = { getContext: (_:string, args:WebGLContextAttributes) => {
+    options.push(args);
+    return { getContextAttributes:()=>args, getExtension:()=>null };
+  }} as unknown as OffscreenCanvas;
+  new GlMeshRenderer(canvas);
+  new GlMeshRenderer(canvas,true,false,false,false,false);
+  expect(options.map(value=>value.preserveDrawingBuffer)).toEqual([true,false]);
+  expect(options[1]).toMatchObject({alpha:true,premultipliedAlpha:true,depth:false});
+});

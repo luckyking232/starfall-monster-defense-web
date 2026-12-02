@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
 import { BATTLE_PACKET_LUA, copyRawBattlePacket, decodeBattlePacket, rememberBattleRenderPacket, takeBattlePacket, takeBattleRenderPacket } from '../../runtime/ui/battle-packet';
 import { BattlePacketPool } from '../../runtime/ui/battle-packet-pool';
+import { BATTLE_POSE_JOURNAL_LUA } from '../../runtime/ui/battle-pose-journal';
+import { BATTLE_SOURCE_POSE_WIRE_LUA } from '../../runtime/ui/battle-source-pose-wire';
 import { decodeBattleSnapshot } from '../../runtime/ui/battle-snapshot';
 import type { LuaEngineLike } from '../../runtime/ui/host';
 
@@ -29,6 +31,61 @@ afterEach(() => lua.global.close());
 afterAll(() => {
   unlinkSync(join(scratch, 'vendor.cjs'));
   rmdirSync(scratch);
+});
+
+test('source journal borrows dirty rows and emits the same bytes after native vectors change', async () => {
+  const borrowed = await lua.doString(String.raw`
+    ${BATTLE_SOURCE_POSE_WIRE_LUA}
+    ${BATTLE_POSE_JOURNAL_LUA}
+    local function vector(x,y,z) return {x=x,y=y,z=z} end
+    local owners,starts={},{}
+    local parent={instance=18,transform={localPosition=vector(1,2,3),localScale=vector(1,1,1)},worldPath='parent',bornFrame=1}
+    local model={instance=31,transform={localPosition=vector(0.0,2,3),localScale=vector(1,1,1),parent=parent.transform},
+      worldPath='model',animation='move',animationTime=0.125,bornFrame=2}
+    local unit={uid=4,id=78001111,camp=2,position=vector(0.0,5,7),model=model,curState='MOVE',
+      IsDestroy=function(self) return self.curState=='DESTROY' end}
+    local bullet={uid=7,position=vector(-2,4,8),model=parent}
+    owners[parent.transform]=parent
+    starts[model]=3
+    local audit,wire=newPoseJournal(starts,owners,false),newPoseJournal(starts,owners,false)
+    local original,fast=newSourcePoseWire(),newSourcePoseWire()
+    local data,scene,control={stageId=78000021,killEnemyCount=7,curExp=25,speedIndex=2},
+      {pixelsPerUnit=60,curMonsterWave=3},{curFixedFrame=10}
+    local borrowed
+    local function compare()
+      local frame=control.curFixedFrame
+      local snapshot=audit.capture(data,scene,control,parent,0.125)
+      local live=wire.capture(data,scene,control,parent,0.125,true)
+      if frame==10 then borrowed=live.models[31]==model and live.units[4]==unit and live.bullets[7]==bullet end
+      assert(fast(live,30,frame%2==0)==original(snapshot,30,frame%2==0),'wire bytes at frame '..frame)
+      control.curFixedFrame=frame+1
+    end
+    for _,journal in ipairs({audit,wire}) do journal.addUnit(unit); journal.addBullet(bullet); journal.effect(parent,true) end
+    compare()
+    model.transform.localPosition.x=-0.0
+    model.transform.localScale.y=2
+    model.transform.right=vector(0.125,-3.5,0)
+    model.animationTime=0.49999999999999994
+    unit.position.x=-0.0
+    bullet.position.x=25
+    for _,journal in ipairs({audit,wire}) do journal.model(model); journal.alias(unit.position); journal.bullet(bullet) end
+    compare()
+    model.transform.right=nil
+    model.transform.parent=nil
+    starts[model]=4
+    unit.modelTimeScale=0
+    unit.curState='DEAD'
+    model.visible=false
+    model.flipped=true
+    model.order=-0.0
+    for _,journal in ipairs({audit,wire}) do journal.model(model); journal.unit(unit) end
+    compare()
+    model.destroyed=true
+    for _,journal in ipairs({audit,wire}) do journal.model(model); journal.removeUnit(unit); journal.removeBullet(bullet) end
+    compare()
+    return borrowed
+  `);
+  expect(borrowed).toBe(true);
 });
 
 const world = String.raw`
