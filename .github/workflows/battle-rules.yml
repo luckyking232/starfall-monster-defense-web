@@ -1,5 +1,7 @@
 name: Original battle regression
 on:
+  push:
+    branches: [qa/pause-observation-3f43]
   pull_request:
     paths:
       - 'apps/game/runtime/ui/**'
@@ -36,7 +38,11 @@ jobs:
         env:
           STARFALL_FULL_MATRIX: '1'
   presentation:
-    name: Battle playback and player controls
+    name: Diagnose original pause (${{ matrix.scope }})
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [isolated, regression]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -51,13 +57,20 @@ jobs:
       - run: npm ci
       - run: npm run build:qa
       - run: npx playwright install --with-deps chromium
-      - run: npx playwright test replay stage18 natural-settlement original-lifecycle original-projectiles dina-boulder damage-number-pool damage-number-batch damage-commands worker-battle-clock offscreen-battle gl-mesh stress-stage
+      - if: matrix.scope == 'isolated'
+        run: npx playwright test stress-stage --repeat-each=3
         env:
           STARFALL_PLAYER_RUN: '1'
-      - if: failure()
+      - if: matrix.scope == 'regression'
+        run: npx playwright test replay stage18 natural-settlement original-lifecycle original-projectiles dina-boulder damage-number-pool damage-number-batch damage-commands worker-battle-clock offscreen-battle gl-mesh stress-stage
+        env:
+          STARFALL_PLAYER_RUN: '1'
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: battle-regression-errors
-          path: apps/game/test-results/**/error-context.md
+          name: pause-evidence-${{ matrix.scope }}
+          path: |
+            apps/game/test-results/**/error-context.md
+            apps/game/test-results/**/native-pause*
           if-no-files-found: ignore
           retention-days: 3

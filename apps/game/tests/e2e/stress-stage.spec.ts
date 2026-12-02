@@ -1,4 +1,5 @@
 import {expect,test} from '@playwright/test';
+import {writeFile} from 'node:fs/promises';
 import type {UiClientRequest,UiHostMessage} from '../../runtime/ui/protocol';
 import type {DirectDrawReceipt} from '../../runtime/ui/direct-battle-port';
 import {openChooser,originalClick} from './navigation';
@@ -6,6 +7,15 @@ import {openChooser,originalClick} from './navigation';
 test('从空档设置进入全技能怪海，报告最慢时段并保留原存档',async({page},info)=>{
   test.setTimeout(240000);
   await page.addInitScript(()=>{
+    const rows:unknown[]=[];
+    Object.assign(window,{pauseSamples:rows});
+    const add=(type:string,data:unknown)=>{rows.push({at:performance.now(),type,data});if(rows.length>170)rows.shift();};
+    window.addEventListener('qa-pause-sample',e=>add('fgui',(e as CustomEvent).detail));
+    for(const kind of ['pointerdown','pointerup']) window.addEventListener(kind,(e:Event)=>{
+      const p=e as PointerEvent, target=e.target as Element;
+      add(kind,{x:p.clientX,y:p.clientY,buttons:p.buttons,id:p.pointerId,tag:target.tagName,aria:target.getAttribute('aria-label'),
+        trusted:e.isTrusted,hit:document.elementFromPoint(p.clientX,p.clientY)?.outerHTML.slice(0,140)});
+    },true);
     const seen={starts:0,frame:0,opponents:0,heroes:[] as number[],choiceWindows:0,clicks:0};
     Object.assign(window,{stressObservation:seen});
     const remember = (frame:number,opponents:number) => {
@@ -47,14 +57,40 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
     /最差一秒 \d+ FPS.*P95 \d+ ms/, {timeout:30000});
   async function pressOriginalOnce(x:number,y:number,expectedWindow:string) {
     const before=(await observation()).clicks;
+    const attempts:unknown[]=[];
+    const inspect=()=>page.evaluate(()=>window.dispatchEvent(new Event('qa-inspect-pause')));
+    await inspect();
     // An input before the authored transition is ready may be ignored. Once sent, let
     // the busy worker handle it. A second tap on the original pause screen resumes play.
     await expect(async()=>{
-      if((await observation()).clicks===before) await originalClick(page,x,y);
-      expect((await observation()).clicks).toBeGreaterThan(before);
-    }).toPass({timeout:15000});
+      const started=Date.now();
+      try {
+        const initial=await observation();
+        if(initial.clicks===before) await originalClick(page,x,y);
+        const after=await observation();
+        attempts.push({started,finished:Date.now(),initial:{...initial},after:{...after}});
+        expect(after.clicks).toBeGreaterThan(before);
+      } catch(e) {attempts.push({started,error:String(e)});throw e;}
+    }).toPass({timeout:15000}).catch(async error=>{
+      await inspect();
+      const evidence=await page.evaluate(()=>({
+        vis:document.visibilityState,active:document.activeElement?.outerHTML.slice(0,100),focused:document.hasFocus(),
+        view:[innerWidth,innerHeight,devicePixelRatio],seen:Reflect.get(window,'stressObservation'),rows:Reflect.get(window,'pauseSamples'),
+        regions:[...document.querySelectorAll('[role="region"]')].map(n=>n.getAttribute('aria-label')),
+        canvas:[...document.querySelectorAll('canvas')].map(c=>({rect:c.getBoundingClientRect().toJSON(),w:c.width,h:c.height,css:c.className,
+          aria:c.getAttribute('aria-label'),pointer:getComputedStyle(c).pointerEvents,display:getComputedStyle(c).display})),
+        live:document.querySelector('.stress-live')?.textContent}));
+      const value=JSON.stringify({...evidence,attempts},null,2);
+      await writeFile(info.outputPath('native-pause-check.json'),value);
+      console.log('NATIVE_PAUSE',JSON.stringify({before,x,y,expectedWindow,seen:evidence.seen,last:evidence.rows.slice(-12)}));
+      await page.screenshot({path:info.outputPath('native-pause.png'),timeout:5000}).catch(()=>{});
+      throw error;
+    });
     await expect(page.getByRole('region',{name:expectedWindow,exact:true})).toBeVisible({timeout:25000});
     expect((await observation()).clicks).toBe(before+1);
+    await inspect();
+    const success=await page.evaluate(()=>({seen:Reflect.get(window,'stressObservation'),rows:Reflect.get(window,'pauseSamples')}));
+    await writeFile(info.outputPath('native-pause-ok-'+before+'.json'),JSON.stringify(success,null,2));
   }
   const openTab=async()=>{
     await page.getByRole('button',{name:'网页设置'}).click();
