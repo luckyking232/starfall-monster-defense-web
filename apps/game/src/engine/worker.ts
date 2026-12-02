@@ -1,4 +1,5 @@
 import { ensureLuaWorkerWebAssembly, importVerifiedWorkerScript, LUA_WASM_FALLBACK } from '../../runtime/lua-worker';
+import { sha256Hex } from '../platform/sha256';
 
 const RULES_PROTOCOL = 'starfall.monster-defense.rules/1';
 const RULES_VERSION = '134395529309427262';
@@ -84,7 +85,7 @@ async function runtimeFile(path: string): Promise<Uint8Array> {
   const manifest = await runtimeManifest();
   const expected = manifest.files[path]?.sha256;
   if (!expected) fail('runtime-unlisted', path);
-  const actual = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (x) => x.toString(16).padStart(2, '0')).join('');
+  const actual = await sha256Hex(bytes);
   if (actual !== expected) fail('runtime-hash', path);
   return bytes;
 }
