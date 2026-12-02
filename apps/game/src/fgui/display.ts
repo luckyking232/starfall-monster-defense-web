@@ -680,23 +680,6 @@ export class FguiRuntime {
         this.sys.game.canvas.dataset['damageFlatten'] = '0';
         this.sys.game.canvas.dataset['damageTimeline'] = 'original';
         runtime.scene = this;
-        const probe = (what: string, data: unknown) => window.dispatchEvent(new CustomEvent('qa-pause-sample', {detail:{what,data}}));
-        window.addEventListener('qa-inspect-pause', () => {
-          const view=runtime.windowViews.get('MiniGameBattleUIWindow');
-          const buttons=[...(view?.nodes.values()??[])].filter(n=>n.path.endsWith('PauseBtn')).map(n=>{
-            const m=n.container.getWorldTransformMatrix();
-            const topLeft=m.transformPoint(0,0),bottomRight=m.transformPoint(n.width,n.height);
-            return {path:n.path,interactive:runtime.canInteract(n),enabled:n.container.input?.enabled,
-              listeners:n.source.clickHandlerCount,topLeft:[topLeft.x,topLeft.y],bottomRight:[bottomRight.x,bottomRight.y]};
-          });
-          probe('snapshot',{topWindow:runtime.topWindow,activeView:runtime.activeView,windows:[...runtime.windowViews.keys()],
-            inert:runtime.parent.inert,buttons,loop:this.sys.game.loop.actualFps,pointer:[this.input.activePointer.x,this.input.activePointer.y]});
-        });
-        for(const event of [Phaser.Input.Events.POINTER_DOWN,Phaser.Input.Events.POINTER_UP]){
-          this.input.on(event,(p:Phaser.Input.Pointer,hits:Phaser.GameObjects.GameObject[])=>{
-            probe(event,{x:p.x,y:p.y,down:p.primaryDown,canvas:p.downElement===this.sys.game.canvas,hits:hits?.slice(0,4).map(x=>x.name)});
-          });
-        }
         this.input.on(Phaser.Input.Events.POINTER_MOVE, (pointer: Phaser.Input.Pointer) => runtime.movePress(pointer));
         for (const event of [Phaser.Input.Events.POINTER_UP, Phaser.Input.Events.POINTER_UP_OUTSIDE]) {
           this.input.on(event, (pointer: Phaser.Input.Pointer) => runtime.presses.delete(pointer.id));
@@ -1144,12 +1127,10 @@ export class FguiRuntime {
         this.insideListClips(node, localX, localY) && this.insideStageSign(node, localX, localY);
     });
     node.container.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      window.dispatchEvent(new CustomEvent('qa-pause-sample',{detail:{what:'node-down',data:{path:node.path,down:pointer.primaryDown,canvas:pointer.downElement===this.game?.canvas}}}));
       // Window events may clean up a drag outside the canvas. Only a canvas press starts one.
       if (pointer.primaryDown && pointer.downElement === this.game?.canvas) this.beginPress(node, pointer);
     });
     node.container.on('pointerup', (pointer: Phaser.Input.Pointer) => {
-      window.dispatchEvent(new CustomEvent('qa-pause-sample',{detail:{what:'node-up',data:{path:node.path,pressed:this.presses.get(pointer.id)?.action?.path,allowed:this.canInteract(node)}}}));
       const press = this.presses.get(pointer.id);
       if (!press || press.dragged || pointer.wasCanceled || pointer.upElement !== this.game?.canvas || !this.canInteract(node)) return;
       const target = this.clickTarget(node);

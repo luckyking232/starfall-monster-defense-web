@@ -2,14 +2,14 @@ import {expect,test} from '@playwright/test';
 import {writeFile} from 'node:fs/promises';
 import type {UiClientRequest,UiHostMessage} from '../../runtime/ui/protocol';
 import type {DirectDrawReceipt} from '../../runtime/ui/direct-battle-port';
-import {openChooser,originalClick} from './navigation';
+import {openChooser,originalClick,originalPointMapper} from './navigation';
 
 test('从空档设置进入全技能怪海，报告最慢时段并保留原存档',async({page},info)=>{
   test.setTimeout(240000);
   await page.addInitScript(()=>{
     const rows:unknown[]=[];
     Object.assign(window,{pauseSamples:rows});
-    const add=(type:string,data:unknown)=>{rows.push({at:performance.now(),type,data});if(rows.length>170)rows.shift();};
+    const add=(type:string,data:unknown)=>{rows.push({at:performance.now(),wall:Date.now(),type,data});if(rows.length>170)rows.shift();};
     window.addEventListener('qa-pause-sample',e=>add('fgui',(e as CustomEvent).detail));
     for(const kind of ['pointerdown','pointerup']) window.addEventListener(kind,(e:Event)=>{
       const p=e as PointerEvent, target=e.target as Element;
@@ -33,7 +33,7 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
     const Base=window.Worker;
     window.Worker=class extends Base {
       override postMessage(message:UiClientRequest,options?:StructuredSerializeOptions|Transferable[]) {
-        if(message.type==='click') seen.clicks++;
+        if(message.type==='click') {seen.clicks++;add('sent-click',{id:message.componentId,count:seen.clicks});}
         super.postMessage(message,options as StructuredSerializeOptions);
       }
       constructor(url:string|URL,options?:WorkerOptions){
@@ -56,17 +56,32 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   const waitForTimedDraws = () => expect(page.locator('.stress-live')).toHaveText(
     /最差一秒 \d+ FPS.*P95 \d+ ms/, {timeout:30000});
   async function pressOriginalOnce(x:number,y:number,expectedWindow:string) {
+    let throttle;
+    if(expectedWindow==='战斗暂停' && Number(process.env['QA_PAUSE_SLOW'])>1) {
+      throttle=await page.context().newCDPSession(page);
+      await throttle.send('Emulation.setCPUThrottlingRate',{rate:Number(process.env['QA_PAUSE_SLOW'])});
+    }
+    const timing:Array<{name:string;at:number}>=[];
+    Reflect.set(globalThis,'qaPointerTiming',timing);
+    const cached=process.env['QA_PAUSE_METHOD']==='mapped'?(await originalPointMapper(page))(x,y):undefined;
     const before=(await observation()).clicks;
     const attempts:unknown[]=[];
     const inspect=()=>page.evaluate(()=>window.dispatchEvent(new Event('qa-inspect-pause')));
     await inspect();
     // An input before the authored transition is ready may be ignored. Once sent, let
     // the busy worker handle it. A second tap on the original pause screen resumes play.
+    timing.push({name:'deadline-start',at:Date.now()});
     await expect(async()=>{
       const started=Date.now();
       try {
         const initial=await observation();
-        if(initial.clicks===before) await originalClick(page,x,y);
+        if(initial.clicks===before) {
+          if(cached) {
+            timing.push({name:'mouse-click-start',at:Date.now()});
+            await page.mouse.click(cached.x,cached.y);
+            timing.push({name:'mouse-click-returned',at:Date.now()});
+          } else await originalClick(page,x,y);
+        }
         const after=await observation();
         attempts.push({started,finished:Date.now(),initial:{...initial},after:{...after}});
         expect(after.clicks).toBeGreaterThan(before);
@@ -80,7 +95,7 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
         canvas:[...document.querySelectorAll('canvas')].map(c=>({rect:c.getBoundingClientRect().toJSON(),w:c.width,h:c.height,css:c.className,
           aria:c.getAttribute('aria-label'),pointer:getComputedStyle(c).pointerEvents,display:getComputedStyle(c).display})),
         live:document.querySelector('.stress-live')?.textContent}));
-      const value=JSON.stringify({...evidence,attempts},null,2);
+      const value=JSON.stringify({...evidence,attempts,timing},null,2);
       await writeFile(info.outputPath('native-pause-check.json'),value);
       console.log('NATIVE_PAUSE',JSON.stringify({before,x,y,expectedWindow,seen:evidence.seen,last:evidence.rows.slice(-12)}));
       await page.screenshot({path:info.outputPath('native-pause.png'),timeout:5000}).catch(()=>{});
@@ -88,9 +103,10 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
     });
     await expect(page.getByRole('region',{name:expectedWindow,exact:true})).toBeVisible({timeout:25000});
     expect((await observation()).clicks).toBe(before+1);
+    if(throttle){await throttle.send('Emulation.setCPUThrottlingRate',{rate:1});await throttle.detach();}
     await inspect();
     const success=await page.evaluate(()=>({seen:Reflect.get(window,'stressObservation'),rows:Reflect.get(window,'pauseSamples')}));
-    await writeFile(info.outputPath('native-pause-ok-'+before+'.json'),JSON.stringify(success,null,2));
+    await writeFile(info.outputPath('native-pause-ok-'+before+'.json'),JSON.stringify({...success,timing,attempts},null,2));
   }
   const openTab=async()=>{
     await page.getByRole('button',{name:'网页设置'}).click();
