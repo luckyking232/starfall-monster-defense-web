@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
-import { stripUnusedEffectLightingInputs, stripUnusedEffectNormal } from '../../src/presentation/effect-shader';
+import { stripUnusedEffectLightingInputs, stripUnusedEffectNormal, stripUnusedEffectVertexInputs } from '../../src/presentation/effect-shader';
 
 const declaration = 'varying highp vec3 vs_TEXCOORD7;';
 const writes = [
@@ -83,6 +83,32 @@ test('removes the dead normal while retaining an attribute read by another expre
 test('leaves the active explosion normal unchanged', () => {
   const { vertex, fragment } = shaderForMaterial('MiniGame022_liedixiya_boomnoise');
   expect(stripUnusedEffectNormal(vertex, fragment)).toBe(vertex);
+});
+
+test('drops the authored second texture coordinate only for programs with no fragment consumer', () => {
+  const input = /\b(?:in_TEXCOORD2|vs_TEXCOORD2)\b/;
+  const changes = Object.entries(shaders).flatMap(([id, { vertex, fragment }]) => {
+    const rewritten = stripUnusedEffectVertexInputs(vertex, fragment);
+    if (!input.test(vertex)) return [];
+    if (input.test(fragment)) {
+      expect(rewritten.split('\n').filter(line => input.test(line))).toEqual(vertex.split('\n').filter(line => input.test(line)));
+      return [];
+    }
+    return input.test(rewritten) ? [] : [id];
+  });
+  expect(changes.sort()).toEqual([
+    '-4015514059479912215_161', '-4015514059479912215_446',
+    ...[5, 6, 8, 9, 11, 14].map(index => '4117413565167889535_' + index),
+  ].sort());
+});
+
+test('keeps the second texture coordinate attribute if another vertex expression reads it', () => {
+  const { vertex, fragment } = shaderForMaterial('loading_cube_edge');
+  const liveRead = '    gl_Position += in_TEXCOORD2;';
+  const translated = stripUnusedEffectVertexInputs(vertex.replace('    return;', liveRead + '\n    return;'), fragment);
+  expect(translated).toContain('attribute highp vec4 in_TEXCOORD2;');
+  expect(translated).toContain(liveRead);
+  expect(translated).not.toMatch(/\bvs_TEXCOORD2\b/);
 });
 
 const deadLightingLines = new Set([

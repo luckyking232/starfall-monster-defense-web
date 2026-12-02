@@ -11,6 +11,13 @@ const normalInputs = [
   { symbols: /\bin_NORMAL0\b/,
     declaration: /^attribute[ \t]+highp[ \t]+vec3[ \t]+in_NORMAL0;$/ },
 ];
+const texcoord2Varying = /\bvs_TEXCOORD2\b/;
+const texcoord2Input = /\bin_TEXCOORD2\b/;
+const texcoord2Lines = [
+  'varying highp vec4 vs_TEXCOORD2;',
+  'vs_TEXCOORD2.xzw = vec3(0.0, 0.0, 0.0);',
+  'vs_TEXCOORD2.y = in_TEXCOORD2.y;',
+];
 const lightingInputs = [
   {
     symbols: /\b(?:_WorldSpaceCameraPos|vs_TEXCOORD8)\b/,
@@ -77,5 +84,16 @@ export function stripUnusedEffectNormal(vertex: string, fragment: string): strin
     // Remove the declaration only when the deleted writes were its only use.
     if (!symbols.test(fragment)) removeUnusedLines(lines, symbols, [declaration]);
   }
+  return lines.join('\n');
+}
+
+export function stripUnusedEffectVertexInputs(vertex: string, fragment: string): string {
+  const lighting = stripUnusedEffectLightingInputs(vertex, fragment);
+  const source = stripUnusedEffectNormal(lighting, fragment);
+  if (!texcoord2Input.test(source) || texcoord2Varying.test(fragment) ||
+      !authoredSyntax(source, vertexDirectives) || !authoredSyntax(fragment, fragmentDirectives)) return source;
+  const lines = source.split('\n');
+  if (!removeUnusedLines(lines, texcoord2Varying, texcoord2Lines)) return source;
+  if (!texcoord2Input.test(fragment)) removeUnusedLines(lines, texcoord2Input, ['attribute highp vec4 in_TEXCOORD2;']);
   return lines.join('\n');
 }
