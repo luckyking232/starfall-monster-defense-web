@@ -75,3 +75,15 @@ test('mesh particles compose the native matrix without projecting a point used o
   expect(second[0]).toBeInstanceOf(Float32Array);
   expect(second[0]).not.toBe(first[0]);
 });
+
+test('reuses only the caller-owned draw records and updates them in original submission order', () => {
+  const {sampler,model} = particleMatrixSampler(0);
+  const slots: ReturnType<MeshProjectiles['layers']> = [];
+  const first = sampler.layers([model],1,slots).map(row=>row.command);
+  const reference = sampler.layers([model],1.5).map(row=>({...row.command}));
+  const second = sampler.layers([model],1.5,slots).map(row=>row.command);
+  expect(second).toEqual(reference);
+  expect(second[0]).toBe(first[0]);
+  expect(second[0]).not.toBe(reference[0]);
+  expect(sampler.layers([],2,slots)).toHaveLength(0);
+});

@@ -433,7 +433,7 @@ export class MeshProjectiles {
     return layers;
   }
 
-  layers(models: readonly NativeModel[], seconds: number): Layer[] {
+  layers(models: readonly NativeModel[], seconds: number, slots?: Layer[]): Layer[] {
     const { draws, live } = this;
     const { prefabs, cameras, additive, meshes, materials } = this.graphics;
     draws.length = 0;
@@ -455,14 +455,36 @@ export class MeshProjectiles {
       for (const [index, layer] of layers.entries()) {
         const world = poses[index]!;
         const command = (mesh: string, material: string, pose: DrawPose, color: number[], particle?: ParticleSample) => {
-          draws.push({ order: model.order + layer.order, depth: pose.pose[14]! + (layer.sortingFudge ?? 0),
-            additive: additive.has(material),
-            command: { mesh: meshes.get(mesh)!, material: materials.get(material)!,
+          const order = model.order + layer.order, depth = pose.pose[14]! + (layer.sortingFudge ?? 0);
+          const useAdditive = additive.has(material), meshHandle = meshes.get(mesh)!, materialHandle = materials.get(material)!;
+          const slot = slots?.[draws.length];
+          if (slot) {
+            slot.order = order;
+            slot.depth = depth;
+            slot.additive = useAdditive;
+            const draw = slot.command;
+            draw.mesh = meshHandle;
+            draw.material = materialHandle;
+            draw.objectToWorld = pose.pose;
+            draw.worldToObject = pose.inverse;
+            draw.viewProjection = viewProjection;
+            draw.cameraPosition = cameraPosition;
+            draw.time = time;
+            draw.vertexColor = color;
+            draw.uvRect = particle?.uv;
+            draw.custom1 = particle?.custom1;
+            draws.push(slot);
+            return;
+          }
+          const row = { order, depth, additive:useAdditive,
+            command: { mesh: meshHandle, material: materialHandle,
               objectToWorld: pose.pose, worldToObject: pose.inverse, viewProjection, cameraPosition,
               time, vertexColor: color,
               ...(particle?.uv ? { uvRect: particle.uv } : {}), ...(particle?.custom1 ? { custom1: particle.custom1 } : {}),
             },
-          });
+          };
+          slots?.push(row);
+          draws.push(row);
         };
         const emitter = layer.particle;
         if (!emitter) {

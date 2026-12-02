@@ -55,8 +55,8 @@ export interface GlMeshInstance {
   cameraPosition: Numbers;
   /** Modulates per-vertex colors, or supplies COLOR0 if there is no color buffer. */
   vertexColor?: Numbers;
-  uvRect?: readonly [number, number, number, number];
-  custom1?: Numbers;
+  uvRect?: readonly [number, number, number, number] | undefined;
+  custom1?: Numbers | undefined;
   uniforms?: Readonly<Record<string, UniformValue>>;
 }
 
