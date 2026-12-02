@@ -1,4 +1,5 @@
 import { element } from '../scenes/dom';
+import { redactUiDiagnosticText, type UiErrorMessage } from '../../runtime/ui/protocol';
 
 type Task = { label:string; stageId?:number; prepare:()=>Promise<void>; skip?:()=>void };
 
@@ -11,17 +12,12 @@ export async function prepareBattleResource(resource: string, prepare: () => Pro
   catch (error) { throw new BattleResourceError(resource,error); }
 }
 
-function redactAssetUrls(message: string): string {
-  return message.replace(/(\bhttps?:\/\/)[^\s/@]+@/gi,'$1')
-    .replace(/((?:\bhttps?:\/\/|(?:^|[\s('"=])(?:\.{1,2}\/|\/|assets\/))[^\s<>"'?#]*)[?#][^\s<>"']*/gi,'$1');
-}
-
 function failureReasons(error: unknown): string[] {
   const reasons: string[] = [];
   const seen = new Set<unknown>();
   const messages = new Set<string>();
   const append = (message: string, depth: number) => {
-    const clean = redactAssetUrls(message.trim());
+    const clean = redactUiDiagnosticText(message.trim());
     if (!clean || messages.has(clean)) return;
     messages.add(clean);
     reasons.push('  '.repeat(depth) + clean);
@@ -44,17 +40,13 @@ function failureReasons(error: unknown): string[] {
   return reasons.length ? reasons : ['浏览器未提供错误详情'];
 }
 
-function appendDiagnostic(row: HTMLElement, task: Task, error: unknown): void {
-  const resource = error instanceof BattleResourceError ? error.resource : undefined;
-  const reasons = failureReasons(error instanceof BattleResourceError ? error.cause : error);
-  const direct = reasons[0]!.trim().replace(/\s+/g,' ');
-  const shortReason = direct.length > 140 ? direct.slice(0,139) + '…' : direct;
-  row.append(element('p','battle-wait-reason',[resource,shortReason].filter(Boolean).join(' · ')));
-
+function diagnosticContext(stageId?: number) {
   const build = document.querySelector<HTMLMetaElement>('meta[name="game-build"]')?.content;
   const channel = document.querySelector<HTMLMetaElement>('meta[name="game-channel"]')?.content;
-  const report = [task.label + '加载失败', build && `构建 ${build}`, channel && `发布渠道 ${channel}`,
-    task.stageId !== undefined && `关卡 ${task.stageId}`, resource, ...reasons].filter(Boolean).join('\n');
+  return [build && `构建 ${build}`, channel && `发布渠道 ${channel}`, stageId !== undefined && `关卡 ${stageId}`];
+}
+
+function appendDiagnosticDetails(row: HTMLElement, report: string): void {
   const details = element('details','battle-wait-diagnostic');
   const text = element('textarea');
   text.value = report;
@@ -78,6 +70,23 @@ function appendDiagnostic(row: HTMLElement, task: Task, error: unknown): void {
   };
   details.append(element('summary',undefined,'查看诊断'),text,copy,status);
   row.append(details);
+}
+
+function appendDiagnostic(row: HTMLElement, task: Task, error: unknown): void {
+  const resource = error instanceof BattleResourceError ? error.resource : undefined;
+  const reasons = failureReasons(error instanceof BattleResourceError ? error.cause : error);
+  const direct = reasons[0]!.trim().replace(/\s+/g,' ');
+  const shortReason = direct.length > 140 ? direct.slice(0,139) + '…' : direct;
+  row.append(element('p','battle-wait-reason',[resource,shortReason].filter(Boolean).join(' · ')));
+  appendDiagnosticDetails(row, [task.label + '加载失败', ...diagnosticContext(task.stageId), resource, ...reasons].filter(Boolean).join('\n'));
+}
+
+export function appendBattleFailureDiagnostic(panel: HTMLElement, failure: UiErrorMessage, stageId: number, frame?: number): void {
+  const { diagnostic, requestId } = failure;
+  const report = ['战斗失败', ...diagnosticContext(stageId), `最后已知帧 ${frame ?? '未知'}`,
+    diagnostic?.phase && `阶段 ${diagnostic.phase}`, requestId !== undefined && `请求编号 ${requestId}`,
+    `${failure.code}: ${failure.message}`, diagnostic?.stack].filter(Boolean).join('\n');
+  appendDiagnosticDetails(panel, redactUiDiagnosticText(report));
 }
 
 /** Shows only the resources that still prevent the original battle from starting. */

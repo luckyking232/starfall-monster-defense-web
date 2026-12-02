@@ -209,6 +209,16 @@ export interface UiErrorMessage {
   requestId?: number;
   code: string;
   message: string;
+  diagnostic?: { phase: string; stack?: string };
+}
+
+export function redactUiDiagnosticText(text: string): string {
+  return text.replace(/\b(?:blob:|data:|file:\/\/|wasm:)[^\s<>"'()]+/gi, address => {
+    const position = address.match(/(?::\d+:\d+|:wasm-function\[\d+\]:0x[\da-f]+)$/i)?.[0] ?? '';
+    return '[地址省略]' + position;
+  })
+    .replace(/(\bhttps?:\/\/)[^\s/@]+@/gi, '$1')
+    .replace(/((?:\bhttps?:\/\/|(?:^|[\s('"=])(?:\.{1,2}\/|\/|assets\/))[^\s<>"'?#]*)[?#][^\s<>"'()]*/gi, '$1');
 }
 
 export interface UiDisposedMessage extends Envelope {

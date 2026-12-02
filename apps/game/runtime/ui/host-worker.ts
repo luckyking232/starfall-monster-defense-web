@@ -1,6 +1,6 @@
 import '../../src/platform/mobile-builtins';
 import { createOriginalUiHost, type OriginalUiHost } from './host';
-import { UI_PROTOCOL, type UiClientRequest, type UiDirectRenderRequest, type UiHostMessage } from './protocol';
+import { redactUiDiagnosticText, UI_PROTOCOL, type UiClientRequest, type UiDirectRenderRequest, type UiErrorMessage, type UiHostMessage } from './protocol';
 import { MessageWake } from './worker-wake';
 import { AudioImpactTransport } from './audio-impact-transport';
 
@@ -39,7 +39,7 @@ function scheduleBattle(): void {
       battleTimer = undefined;
       advancingBattle = true;
       const scheduledHost = host;
-      enqueue(async () => {
+      enqueue('battle-clock', async () => {
         try {
           if (scheduledHost === host) await host?.advanceBattle();
         } catch (error) {
@@ -55,22 +55,24 @@ function scheduleBattle(): void {
   }
 }
 
-function enqueue(run: () => Promise<void>): void {
+function enqueue(phase: string, run: () => Promise<void>): void {
   serial = serial.then(run).catch((error) => {
-    post(errorMessage(error));
+    post(errorMessage(error, phase));
   }).then(() => {
     audioImpacts?.flush();
     scheduleBattle();
   });
 }
 
-function errorMessage(error: unknown, requestId?: number): UiHostMessage {
-  const err = error as Error & { code?: string };
-  const message: UiHostMessage = {
+function errorMessage(error: unknown, phase: string, requestId?: number): UiErrorMessage {
+  const err = error as (Error & { code?: string }) | null | undefined;
+  const stack = typeof err?.stack === 'string' ? redactUiDiagnosticText(err.stack.slice(0, 2400)).split('\n', 12).join('\n') : undefined;
+  const message: UiErrorMessage = {
     protocol: UI_PROTOCOL,
     type: 'error',
-    code: err.code ?? 'ui-host-failed',
-    message: err.message ?? String(error),
+    code: err?.code ?? 'ui-host-failed',
+    message: err?.message ?? String(error),
+    diagnostic: { phase, ...(stack && { stack }) },
   };
   if (host) message.session = host.session;
   if (requestId !== undefined) message.requestId = requestId;
@@ -191,7 +193,8 @@ async function handle(message: Exclude<UiClientRequest, { type: 'return-world-pa
     error.code = 'bad-action';
     throw error;
   } catch (error) {
-    post(errorMessage(error, requestId));
+    const phase = type === 'presentation' && message.signal?.kind ? `presentation.${message.signal.kind}` : type;
+    post(errorMessage(error, phase, requestId));
   }
 }
 
@@ -200,12 +203,12 @@ scope.onmessage = (event) => {
   if (message?.type === 'return-world-packet') {
     if (message.protocol === UI_PROTOCOL) host?.returnWorldPacket(message.session, message.leaseId, message.packet);
   } else if (message?.type === 'bind-direct-render' || message?.type === 'unbind-direct-render') {
-    enqueue(async () => {
+    enqueue(message.type, async () => {
       if (message.protocol !== UI_PROTOCOL) return;
       if (message.type === 'bind-direct-render') {
         if (host) host.bindDirectRender(message.key, message.port, message.submitSeed);
         else message.port.close();
       } else host?.unbindDirectRender(message.key);
     });
-  } else enqueue(() => handle(message));
+  } else enqueue('request', () => handle(message));
 };
