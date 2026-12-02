@@ -13,11 +13,11 @@ import { StressReport } from './ui/stress-report';
 import type { RuleState } from './engine/protocol';
 import { BattleAudio } from './presentation/battle-audio';
 import { LoadingEffect } from './presentation/loading-effect';
-import { OriginalUiClient } from './ui/client';
+import { OriginalUiClient, UiHostError } from './ui/client';
 import { OriginalUiWindow } from './ui/original-window';
 import { element } from './scenes/dom';
 import { WebSettings } from './ui/web-settings';
-import { BattleWait, prepareBattleResource } from './ui/battle-wait';
+import { appendBattleFailureDiagnostic, BattleWait, prepareBattleResource } from './ui/battle-wait';
 import { EndlessRecordView } from './ui/endless-record-view';
 import type { UiEvent, UiStressLoadoutReport } from '../runtime/ui/protocol';
 import type { DirectDrawReceipt } from '../runtime/ui/direct-battle-port';
@@ -96,6 +96,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
   let drewWorld = false;
   let latestWorld: RuleState | undefined;
   let pendingWorld: RuleState | undefined;
+  let ordinaryBattle: { stageId: number; epoch: number | undefined } | undefined;
   const measuredWorlds = new WeakMap<RuleState,{event: Extract<UiEvent,{name:'world'}>; submitId: number}>();
   let measuredEpoch: number | undefined;
   let measuredFrame = -1;
@@ -184,6 +185,12 @@ async function bootstrap(root: HTMLElement): Promise<void> {
     retry.onclick = () => location.reload();
     panel.setAttribute('role','alert');
     panel.append(element('h1',undefined,'游戏加载失败'),element('p',undefined,reason instanceof Error ? reason.message : String(reason)),retry);
+    if (ordinaryBattle && reason instanceof UiHostError) {
+      const sharedFrame = latestWorld?.stageId === ordinaryBattle.stageId ? latestWorld.fixedFrame : -1;
+      const directFrame = ordinaryBattle.epoch !== undefined && measuredEpoch === ordinaryBattle.epoch ? measuredFrame : -1;
+      const lastFrame = Math.max(sharedFrame, directFrame);
+      appendBattleFailureDiagnostic(panel, reason.failure, ordinaryBattle.stageId, lastFrame >= 0 ? lastFrame : undefined);
+    }
     root.replaceChildren(panel);
   }
   function syncLayers(): void {
@@ -389,6 +396,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       clearTimeout(noticeTimer);
       noticeTimer = window.setTimeout(() => { notice.textContent = ''; },2200);
     } else if (event.name === 'start-battle') {
+      ordinaryBattle = event.stress ? undefined : { stageId: event.stageId, epoch: event.battleEpoch };
       submissionSequence = 0;
       displaySampleId = 0;
       lastDisplay = undefined;
@@ -470,6 +478,7 @@ async function bootstrap(root: HTMLElement): Promise<void> {
       pendingWorld = latestWorld = event.state;
       scheduleWorldFrame();
     } else if (event.name === 'battle-close') {
+      ordinaryBattle = undefined;
       const finishedStress = stress.metrics !== null;
       if (finishedStress) {
         stress.end(performance.now());

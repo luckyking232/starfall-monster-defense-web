@@ -1,6 +1,7 @@
 import { battleOptions } from '../platform/battle-options';
 import {
   UI_PROTOCOL,
+  type UiErrorMessage,
   type UiEvent,
   type UiHostMessage,
   type UiLevelUpResult,
@@ -46,6 +47,12 @@ interface Pending {
   resolve: (value: never) => void;
   reject: (error: Error) => void;
   ready?: UiReadyMessage;
+}
+
+export class UiHostError extends Error {
+  constructor(readonly failure: UiErrorMessage) {
+    super(`${failure.code}: ${failure.message}`);
+  }
 }
 
 const ENDLESS_STAGE = STAGES.find(stage => stage.endless)!.id;
@@ -169,7 +176,7 @@ export class OriginalUiClient {
         const pending = this.pending.get(message.requestId);
         if (pending) {
           this.pending.delete(message.requestId);
-          pending.reject(new Error(`${message.code}: ${message.message}`));
+          pending.reject(new UiHostError(message));
           return;
         }
       }

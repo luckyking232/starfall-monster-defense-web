@@ -1,6 +1,6 @@
 import type { UiEvent, UiHostMessage, UiOp, UiReadyMessage } from '../../runtime/ui/protocol';
 import { FguiRuntime } from '../fgui/display';
-import { OriginalUiClient, type OriginalUiInitOptions } from './client';
+import { OriginalUiClient, UiHostError, type OriginalUiInitOptions } from './client';
 import { toFguiChild } from './tree';
 
 export class OriginalUiWindow {
@@ -68,7 +68,7 @@ export class OriginalUiWindow {
         if (message.event.name === 'start-battle') this.presentedBattle = message.event.battleEpoch;
         this.onEvent(message.event);
       }
-      else if (message.type === 'error') this.fail(new Error(`${message.code}: ${message.message}`));
+      else if (message.type === 'error') this.fail(new UiHostError(message));
     } catch (error) {
       this.fail(error);
     }
