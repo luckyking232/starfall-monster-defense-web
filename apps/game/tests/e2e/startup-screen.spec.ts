@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { openChooser, originalClick } from './navigation';
 
 const uiManifest = /\/assets\/(?:release-[a-f0-9]+\/)?runtime\/ui\/manifest\.json$/;
 const commonFontUrl = /\/source-han-sans-common-[^/]+\.woff2$/;
@@ -91,4 +92,40 @@ test('没有浏览器解压 API 时，使用相同的原格式词条进入游戏
   await page.goto('./');
   await expect(page.getByRole('region', {name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
   expect((await (await table).body()).byteLength).toBeLessThan(50000);
+});
+test('旧移动浏览器没有新版 UUID 和集合方法时能读档并打开原版战场', async ({page}) => {
+  test.setTimeout(120000);
+  const missing = `
+    delete Crypto.prototype.randomUUID;
+    delete Array.prototype.at;
+    delete Object.hasOwn;
+    delete String.prototype.replaceAll;
+    delete AbortSignal.prototype.throwIfAborted;
+  `;
+  await page.addInitScript({content: missing});
+  let rulesPatched = false;
+  await page.route(/\/(?:ui-host-worker|offscreen-battle-worker-[^/]+)\.js$/, async route => {
+    const source = await route.fetch();
+    rulesPatched ||= route.request().url().endsWith('/ui-host-worker.js');
+    await route.fulfill({response:source,body:missing + '\n' + await source.text()});
+  });
+  await page.goto('./');
+  await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
+  expect(rulesPatched).toBe(true);
+  await page.getByRole('button',{name:'网页设置',exact:true}).click();
+  await page.getByRole('button',{name:'存档',exact:true}).click();
+  await page.getByLabel('存档名称').fill('兼容档');
+  await Promise.all([
+    page.waitForEvent('load'),
+    page.getByRole('button',{name:'新建并切换',exact:true}).click(),
+  ]);
+  await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
+  await page.getByRole('button',{name:'网页设置',exact:true}).click();
+  await page.getByRole('button',{name:'存档',exact:true}).click();
+  await expect(page.getByText('当前存档 · 兼容档')).toBeVisible();
+  await page.reload();
+  await openChooser(page);
+  await originalClick(page,145,274);
+  await expect(page.getByRole('region',{name:'魔物抵御战战场',exact:true})).toBeVisible({timeout:45000});
+  await expect(page.locator('.battle-wait')).toBeHidden();
 });

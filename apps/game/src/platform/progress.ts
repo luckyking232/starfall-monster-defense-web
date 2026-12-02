@@ -1,4 +1,5 @@
 import { getStage, STAGES } from '../content/stages';
+import { randomId } from './random-id';
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -172,7 +173,7 @@ export class ProgressStore {
 
   createSlot(name: string): string {
     const index = this.listSlots();
-    const slot = { id: crypto.randomUUID(), name: slotName(name) };
+    const slot = { id: randomId(), name: slotName(name) };
     this.saveIndex({ ...index, slots: [...index.slots, slot], activeSlotId: slot.id });
     return slot.id;
   }
@@ -195,7 +196,7 @@ export class ProgressStore {
     const index = this.listSlots();
     const slots = index.slots.filter((slot) => slot.id !== id);
     if (slots.length === index.slots.length) throw new Error('找不到这个存档。');
-    if (slots.length === 0) slots.push({ id: crypto.randomUUID(), name: DEFAULT_SLOT.name });
+    if (slots.length === 0) slots.push({ id: randomId(), name: DEFAULT_SLOT.name });
     const activeSlotId = index.activeSlotId === id ? slots[0]!.id : index.activeSlotId;
     this.saveIndex({ ...index, activeSlotId, slots });
     this.pending.delete(id);

@@ -28,6 +28,11 @@ COMPAT_FILES = (
     'core-worker/skill-choice/driver.lua',
     'browser-stage1/transport-controls.lua',
 )
+CHECKED_IN_COMPAT_FILES = (
+    'compat/polywasm.worker.js',
+    'compat/polywasm.MIT.txt',
+    'compat/polywasm.provenance.json',
+)
 
 
 def sha(data: bytes) -> str:
@@ -65,6 +70,9 @@ def main() -> None:
 
     if len(records) != 39:
         raise RuntimeError(f'Unexpected runtime file count: {len(records)}')
+    for relative in CHECKED_IN_COMPAT_FILES:
+        data = (destination / relative).read_bytes()
+        records[relative] = {'bytes': len(data), 'sha256': sha(data), 'provenance': 'audited-browser-compatibility'}
     lock = {
         'schema': 'starfall.monster-defense.runtime-input/1',
         'gameResourceVersion': '134395529309427262',

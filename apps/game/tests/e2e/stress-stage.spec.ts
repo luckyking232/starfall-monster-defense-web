@@ -1,7 +1,7 @@
 import {expect,test} from '@playwright/test';
 import type {UiClientRequest,UiHostMessage} from '../../runtime/ui/protocol';
 import type {DirectDrawReceipt} from '../../runtime/ui/direct-battle-port';
-import {openChooser,originalClick} from './navigation';
+import {openChooser,originalPointMapper} from './navigation';
 
 test('从空档设置进入全技能怪海，报告最慢时段并保留原存档',async({page},info)=>{
   test.setTimeout(240000);
@@ -47,12 +47,17 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
     /最差一秒 \d+ FPS.*P95 \d+ ms/, {timeout:30000});
   async function pressOriginalOnce(x:number,y:number,expectedWindow:string) {
     const before=(await observation()).clicks;
-    // An input before the authored transition is ready may be ignored. Once sent, let
-    // the busy worker handle it. A second tap on the original pause screen resumes play.
-    await expect(async()=>{
-      if((await observation()).clicks===before) await originalClick(page,x,y);
-      expect((await observation()).clicks).toBeGreaterThan(before);
-    }).toPass({timeout:15000});
+    const point=mapOriginalPoint(x,y);
+    const tap=()=>page.mouse.click(point.x,point.y);
+    await tap();
+    // Layout and the first input dispatch may take seconds on a software renderer.
+    // A native transition can ignore an early tap. Retry only while no action was sent.
+    if ((await observation()).clicks===before) {
+      await expect(async()=>{
+        if ((await observation()).clicks===before) await tap();
+        expect((await observation()).clicks).toBe(before+1);
+      }).toPass({timeout:15000});
+    }
     await expect(page.getByRole('region',{name:expectedWindow,exact:true})).toBeVisible({timeout:25000});
     expect((await observation()).clicks).toBe(before+1);
   }
@@ -64,6 +69,8 @@ test('从空档设置进入全技能怪海，报告最慢时段并保留原存�
   await page.goto('./');
   await expect(page.getByRole('region',{name:'魔物抵御战活动主页'})).toBeVisible({timeout:45000});
   await expect(page.locator('#startup')).toHaveCount(0);
+  // This scenario uses one fixed viewport. Measure its FGUI canvas before starting the dense battle.
+  const mapOriginalPoint=await originalPointMapper(page);
   const before=await saveKeys();
   await openTab();
   await expect(page.getByLabel('压测渲染方式')).toHaveCount(0);

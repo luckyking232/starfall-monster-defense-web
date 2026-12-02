@@ -55,8 +55,8 @@ export interface GlMeshInstance {
   cameraPosition: Numbers;
   /** Modulates per-vertex colors, or supplies COLOR0 if there is no color buffer. */
   vertexColor?: Numbers;
-  uvRect?: readonly [number, number, number, number];
-  custom1?: Numbers;
+  uvRect?: readonly [number, number, number, number] | undefined;
+  custom1?: Numbers | undefined;
   uniforms?: Readonly<Record<string, UniformValue>>;
 }
 
@@ -179,9 +179,15 @@ function reflectProgram(gl: WebGLRenderingContext, program: WebGLProgram, instan
   for (let i = 0; i < uniformCount; i++) {
     const info = gl.getActiveUniform(program, i);
     if (!info) throw glFailure(gl, 'Could not read a shader uniform.');
-    const location = gl.getUniformLocation(program, info.name);
+    const name = info.name.replace(/\[0\]$/, '');
+    let location = gl.getUniformLocation(program, info.name);
+    if (location === null) {
+      // GLES accepts both names for the first element of an active uniform array.
+      if (name !== info.name) location = gl.getUniformLocation(program, name);
+      else if (info.size > 1) location = gl.getUniformLocation(program, `${name}[0]`);
+    }
     if (location === null) throw glFailure(gl, `Missing location for uniform ${info.name}.`);
-    uniforms.push({ name: info.name.replace(/\[0\]$/, ''), size: info.size, type: info.type, location });
+    uniforms.push({ name, size: info.size, type: info.type, location });
   }
   return { attributes, uniforms };
 }
@@ -437,15 +443,16 @@ export class GlMeshRenderer {
   private invalidated = false;
 
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas, private readonly compositeEffects = false, batchEffects = false,
-    private readonly bitmapTextures = false, preferWebGL2 = false) {
+    private readonly bitmapTextures = false, preferWebGL2: boolean | 'required' = false, preserveDrawingBuffer = true) {
     const attributes = {
-      alpha: true, premultipliedAlpha: compositeEffects, preserveDrawingBuffer: true, depth: false,
+      alpha: true, premultipliedAlpha: compositeEffects, preserveDrawingBuffer, depth: false,
     };
     const modern = preferWebGL2 ? canvas.getContext('webgl2',attributes) as WebGL2RenderingContext | null : null;
+    if (!modern && preferWebGL2 === 'required') throw new Error('Could not create a WebGL 2 context.');
     const gl = modern ?? canvas.getContext('webgl',attributes) as WebGLRenderingContext | null;
     if (!gl) throw new Error('Could not create a battlefield WebGL context.');
     const setup = gl.getContextAttributes();
-    if (!setup?.alpha || !setup.preserveDrawingBuffer) {
+    if (!setup?.alpha || (preserveDrawingBuffer && !setup.preserveDrawingBuffer)) {
       throw glFailure(gl, 'A transparent WebGL drawing buffer with preservation is required.');
     }
     this.gl = gl;

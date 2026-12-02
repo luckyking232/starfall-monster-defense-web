@@ -1,3 +1,4 @@
+import '../../src/platform/mobile-builtins';
 import { createOriginalUiHost, type OriginalUiHost } from './host';
 import { UI_PROTOCOL, type UiClientRequest, type UiDirectRenderRequest, type UiHostMessage } from './protocol';
 import { MessageWake } from './worker-wake';

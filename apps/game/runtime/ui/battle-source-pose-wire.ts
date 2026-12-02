@@ -13,6 +13,12 @@ local function newSourcePoseWire()
     if not a or not b then return a~=b end
     return changed(a.x,b.x) or changed(a.y,b.y) or changed(a.z,b.z)
   end
+  local function storePoint(old,value)
+    if not value then return nil end
+    old=old or {}
+    old.x,old.y,old.z=value.x,value.y,value.z
+    return old
+  end
   local function point(p) return pack('<ddd',p.x,p.y,p.z) end
   return function(batch,fps,full)
     local added,rows={},{}
@@ -42,6 +48,7 @@ local function newSourcePoseWire()
       stage.pixelsPerUnit,batch.seconds,batch.background or 0))
     for _,value in ipairs(fields) do if value~=false then add(pack('<d',value)) end end
 
+    local owners,starts=batch.owners,batch.starts
     local count,finish=0,group()
     for instance,row in pairs(batch.models) do
       local old=models[instance]
@@ -50,28 +57,53 @@ local function newSourcePoseWire()
         models[instance]=nil
         count=count+1
       else
+        local position,scale,right,parent,clipStart
+        if owners then
+          local transform=row.transform
+          local parentModel=owners[transform.parent]
+          position,scale,right=transform.localPosition,transform.localScale,transform.right
+          parent,clipStart=parentModel and parentModel.instance,starts[row]
+        else
+          position,scale,right=row.localPosition,row.localScale,row.right
+          parent,clipStart=row.parent,row.clipStart
+        end
+        local animation,clock,visible,flipped,order=row.animation,row.animationTime,row.visible,row.flipped,row.order
         local mask=0
-        if not old or moved(row.localPosition,old.localPosition) then mask=mask | 1 end
-        if not old or moved(row.localScale,old.localScale) then mask=mask | 2 end
-        if not old or moved(row.right,old.right) then mask=mask | 4 end
-        if not old or row.parent~=old.parent then mask=mask | 8 end
-        if not old or row.animation~=old.animation or row.clipStart~=old.clipStart then mask=mask | 16 end
-        if not old or changed(row.animationTime,old.animationTime) then mask=mask | 32 end
-        if not old or row.visible~=old.visible or row.flipped~=old.flipped then mask=mask | 64 end
-        if not old or changed(row.order,old.order) then mask=mask | 128 end
-        if not old then mask=mask | 256 end
+        if old then
+          if moved(position,old.position) then mask=mask | 1 end
+          if moved(scale,old.scale) then mask=mask | 2 end
+          if moved(right,old.right) then mask=mask | 4 end
+          if parent~=old.parent then mask=mask | 8 end
+          if animation~=old.animation or clipStart~=old.clipStart then mask=mask | 16 end
+          if changed(clock,old.clock) then mask=mask | 32 end
+          if visible~=old.visible or flipped~=old.flipped then mask=mask | 64 end
+          if changed(order,old.order) then mask=mask | 128 end
+        else
+          mask=511
+          old={}
+          models[instance]=old
+        end
         if mask~=0 then
           add(pack('<I4I2',instance,mask))
-          if mask & 1~=0 then add(point(row.localPosition)) end
-          if mask & 2~=0 then add(point(row.localScale)) end
-          if mask & 4~=0 then add(row.right and pack('<Bddd',1,row.right.x,row.right.y,row.right.z) or '\0') end
-          if mask & 8~=0 then add(pack('<I4',row.parent or 0)) end
-          if mask & 16~=0 then add(pack('<I2I4',id(row.animation),row.clipStart or row.bornFrame)) end
-          if mask & 32~=0 then add(pack('<d',row.animationTime or 0)) end
-          if mask & 64~=0 then add(pack('<B',(row.visible==false and 1 or 0) | (row.flipped and 2 or 0))) end
-          if mask & 128~=0 then add(pack('<d',row.order or 0)) end
+          -- Keep only the prior wire values. The next native rule step may mutate a vector in place.
+          if mask & 1~=0 then add(point(position)); old.position=storePoint(old.position,position) end
+          if mask & 2~=0 then add(point(scale)); old.scale=storePoint(old.scale,scale) end
+          if mask & 4~=0 then
+            add(right and pack('<Bddd',1,right.x,right.y,right.z) or '\0')
+            old.right=storePoint(old.right,right)
+          end
+          if mask & 8~=0 then add(pack('<I4',parent or 0)); old.parent=parent end
+          if mask & 16~=0 then
+            add(pack('<I2I4',id(animation),clipStart or row.bornFrame))
+            old.animation,old.clipStart=animation,clipStart
+          end
+          if mask & 32~=0 then add(pack('<d',clock or 0)); old.clock=clock end
+          if mask & 64~=0 then
+            add(pack('<B',(visible==false and 1 or 0) | (flipped and 2 or 0)))
+            old.visible,old.flipped=visible,flipped
+          end
+          if mask & 128~=0 then add(pack('<d',order or 0)); old.order=order end
           if mask & 256~=0 then add(pack('<I2I4',id(row.worldPath),row.bornFrame)) end
-          models[instance]=row
           count=count+1
         end
       end
@@ -83,30 +115,39 @@ local function newSourcePoseWire()
       if not row then
         if old then add(pack('<I4B',uid,0)); count=count+1; units[uid]=nil end
       else
+        local position,model,scale,state,flipped=row.position,row.model,row.modelTimeScale,row.curState,row.isFlip
+        if owners then model=model and model.instance end
         local mask=0
-        if not old or moved(row.position,old.position) then mask=mask | 1 end
-        if not old or changed(row.modelTimeScale,old.modelTimeScale) or row.model~=old.model then mask=mask | 2 end
-        if not old or row.curState~=old.curState or row.isFlip~=old.isFlip then mask=mask | 4 end
-        if not old then mask=mask | 8 end
+        if old then
+          if moved(position,old.position) then mask=mask | 1 end
+          if changed(scale,old.scale) or model~=old.model then mask=mask | 2 end
+          if state~=old.state or flipped~=old.flipped then mask=mask | 4 end
+        else
+          mask=15
+          old={}
+          units[uid]=old
+        end
         if mask==1 then
-          add(pack('<I4Bddd',uid,mask,row.position.x,row.position.y,row.position.z))
+          add(pack('<I4Bddd',uid,mask,position.x,position.y,position.z))
         elseif mask~=0 then
           add(pack('<I4B',uid,mask))
-          if mask & 1~=0 then add(point(row.position)) end
-          if mask & 2~=0 then add(pack('<I4d',row.model or 0,row.modelTimeScale or 1)) end
-          if mask & 4~=0 then add(pack('<I2B',id(row.curState),row.isFlip==true and 1 or 0)) end
+          if mask & 1~=0 then add(point(position)) end
+          if mask & 2~=0 then add(pack('<I4d',model or 0,scale or 1)); old.model,old.scale=model,scale end
+          if mask & 4~=0 then add(pack('<I2B',id(state),flipped==true and 1 or 0)); old.state,old.flipped=state,flipped end
           if mask & 8~=0 then add(pack('<dB',row.id,row.camp)) end
         end
-        if mask~=0 then units[uid]=row; count=count+1 end
+        if mask & 1~=0 then old.position=storePoint(old.position,position) end
+        if mask~=0 then count=count+1 end
       end
     end
     finish(count)
     count,finish=0,group()
     for uid,row in pairs(batch.bullets) do
       if row then
-        local p=row.position
-        if p then add(pack('<I4BI4ddd',uid,3,row.model or 0,p.x,p.y,p.z))
-        else add(pack('<I4BI4',uid,1,row.model or 0)) end
+        local p,model=row.position,row.model
+        if owners then model=model and model.instance end
+        if p then add(pack('<I4BI4ddd',uid,3,model or 0,p.x,p.y,p.z))
+        else add(pack('<I4BI4',uid,1,model or 0)) end
       else add(pack('<I4B',uid,0)) end
       count=count+1
     end

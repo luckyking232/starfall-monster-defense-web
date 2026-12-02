@@ -1,5 +1,9 @@
 export type GameAudioId = string | number;
 
+function checkAudioRequest(signal: AbortSignal): void {
+  if (signal.aborted) throw signal.reason ?? new DOMException('Audio request aborted', 'AbortError');
+}
+
 export interface GameAudioCue {
   sourceOffsetSeconds?: number;
   durationSeconds?: number;
@@ -429,9 +433,9 @@ export class GameAudio {
     if (cached) return cached;
     const { signal } = keep ? this.musicLoads : this.sceneLoads;
     const pending = this.loadBytes(url, signal).then((bytes) => {
-      signal.throwIfAborted();
+      checkAudioRequest(signal);
       return context.decodeAudioData(bytes).then(buffer => {
-        signal.throwIfAborted();
+        checkAudioRequest(signal);
         return buffer;
       });
     });

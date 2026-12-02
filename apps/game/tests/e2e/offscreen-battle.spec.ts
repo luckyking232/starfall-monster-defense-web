@@ -327,14 +327,27 @@ for (const { owner, link } of cases) {
       }
     };
     const directEvidence = () => page.evaluate(() => window.offscreenDirectEvidence);
-    const marker = () => evaluate(() => {
-      const { gl } = globalThis.offscreenBattleProbe;
-      if (!gl || gl.isContextLost()) return [];
-      const pixel = new Uint8Array(4);
-      const y = gl.drawingBufferHeight - 1 - Math.floor(gl.drawingBufferHeight * 0.43);
-      gl.readPixels(2, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-      return [...pixel];
-    });
+    const marker = async () => {
+      const size = await evaluate(() => {
+        const gl = globalThis.offscreenBattleProbe.gl;
+        return gl && !gl.isContextLost() ? { width:gl.drawingBufferWidth, height:gl.drawingBufferHeight } : null;
+      });
+      const bounds = await world.boundingBox();
+      if (!size || !bounds) return [];
+      // A transferred canvas can discard its back buffer once the compositor owns
+      // the image. Sample the center of the diagnostic tile on the displayed page.
+      const x = Math.floor(bounds.x + 5 * bounds.width / size.width);
+      const y = Math.floor(bounds.y + (Math.floor(size.height * 0.43) + 3) * bounds.height / size.height);
+      const screenshot = await page.screenshot({ clip:{ x,y,width:1,height:1 },scale:'css' });
+      return page.evaluate(async bytes => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(bytes)],{type:'image/png'}));
+        try {
+          const context = new OffscreenCanvas(1,1).getContext('2d')!;
+          context.drawImage(bitmap,0,0);
+          return [...context.getImageData(0,0,1,1).data];
+        } finally { bitmap.close(); }
+      }, [...screenshot]);
+    };
     const markerPixel = [244, 32, 161, 255];
     if (direct) {
       expect(await evaluate(() => {

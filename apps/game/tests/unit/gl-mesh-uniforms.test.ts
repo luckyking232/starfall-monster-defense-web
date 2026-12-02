@@ -19,7 +19,8 @@ const inputs = [
 ];
 
 function context(uniforms: (program: number) => typeof inputs = () => inputs,
-  batchAttributes: { name: string; size: number; type: number }[] = []) {
+  batchAttributes: { name: string; size: number; type: number }[] = [],
+  bindable: (name: string) => boolean = () => true) {
   type Location = { program: number; name: string };
   let count = 0, current = 0;
   const writes: { location: Location; value: number[]; source: ArrayLike<number> | number }[] = [];
@@ -47,9 +48,9 @@ function context(uniforms: (program: number) => typeof inputs = () => inputs,
     getActiveAttrib: (program: number, i: number) => attributes(program)[i],
     getAttribLocation: (program: number, name: string) => attributes(program).findIndex(attribute => attribute.name === name),
     getActiveUniform: (program: number, i: number) => uniforms(program)[i],
-    getUniformLocation: (program: number, name: string) => ({ program, name }),
+    getUniformLocation: (program: number, name: string) => bindable(name) ? ({ program, name }) : null,
     useProgram: (program: number) => { current = program; },
-    uniform1fv: write, uniform4fv: write, uniform2iv: write, uniform1i: write,
+    uniform1fv: write, uniform3fv: write, uniform4fv: write, uniform2iv: write, uniform1i: write,
     bindTexture: (_type: number, texture: unknown) => { binds.push(texture); },
   } as Record<string, unknown>, { get: (target, key: string) => target[key] ?? (() => undefined) });
   const canvas = { getContext: () => gl } as unknown as HTMLCanvasElement;
@@ -122,16 +123,24 @@ test('observes mutable references and overrides while reusing packed typed array
   expect(() => renderer.render([a])).toThrow('unity_MatrixVP contains a non-finite float');
 });
 
-test('reuploads on a restored context using a newly linked program and freshly reflected locations', async () => {
-  const { canvas, writes } = context();
-  const before = new GlMeshRenderer(canvas);
-  before.render([instance(before, await material(before, [1, 0, 1, 1], [0, 1]))]);
+test.each(['webgl', 'webgl2'] as const)('reuploads on restored %s using a newly linked program and freshly reflected locations', async api => {
+  const camera = { name: '_WorldSpaceCameraPos', size: 1, type: GL.FLOAT_VEC3 };
+  const { canvas, writes } = context(() => [...inputs, camera]);
+  const render = async () => {
+    const renderer = new GlMeshRenderer(canvas, false, false, false, api === 'webgl2');
+    expect(renderer.api).toBe(api);
+    const draw = instance(renderer, await material(renderer, [1, 0, 1, 1], [0, 1]));
+    renderer.render([{ ...draw, cameraPosition: [2, 3, -4] }]);
+    return renderer;
+  };
+  const before = await render();
   before.invalidate();
   expect(() => before.beginFrame()).toThrow();
-  const after = new GlMeshRenderer(canvas);
-  after.render([instance(after, await material(after, [1, 0, 1, 1], [0, 1]))]);
+  await render();
   expect(writes.filter(write => write.location.name === '_Tint').map(write => write.location.program)).toEqual([1, 2]);
   expect(writes.filter(write => write.location.name === '_MainTex').map(write => write.location.program)).toEqual([1, 2]);
+  expect(writes.filter(write => write.location.name === camera.name).map(write => [write.location.program, write.value]))
+    .toEqual([[1, [2, 3, -4]], [2, [2, 3, -4]]]);
 });
 
 test('only the linked base uniforms determine scalar inverse consumption', async () => {
@@ -149,6 +158,26 @@ test('only the linked base uniforms determine scalar inverse consumption', async
   expect(writes.at(-1)?.value).toEqual(xyzw.slice(0,12));
 });
 
+test.each([
+  ['hlslcc_mtx4x4unity_MatrixVP[0]', 'hlslcc_mtx4x4unity_MatrixVP'],
+  ['hlslcc_mtx4x4unity_MatrixVP', 'hlslcc_mtx4x4unity_MatrixVP[0]'],
+])('uploads the matrix array when reflection reports %s but the driver binds %s', async (reflected, location) => {
+  const vp = { name: reflected, size: 4, type: GL.FLOAT_VEC4 };
+  const { canvas, writes } = context(() => [vp], [], name => name === location);
+  const renderer = new GlMeshRenderer(canvas);
+  const handle = await material(renderer, [1, 1, 1, 1], [0, 1]);
+  renderer.render([instance(renderer, handle)]);
+  expect(writes.map(write => [write.location.name, write.value])).toEqual([[location, xyzw]]);
+});
+
+test('an unbindable live camera uniform still reports a fatal reflection error', async () => {
+  const camera = { name: '_WorldSpaceCameraPos', size: 1, type: GL.FLOAT_VEC3 };
+  const { canvas } = context(() => [camera], [], () => false);
+  const renderer = new GlMeshRenderer(canvas);
+  await expect(material(renderer, [1, 1, 1, 1], [0, 1]))
+    .rejects.toThrow('Missing location for uniform _WorldSpaceCameraPos.');
+});
+
 test('the reflected inverse requirement includes linked instancing and scalar fallbacks', async () => {
   const vertexShader = '#version 100\nuniform vec4 hlslcc_mtx4x4unity_ObjectToWorld[4];\nvoid main() { gl_Position = hlslcc_mtx4x4unity_ObjectToWorld[0]; }';
   const inverseUniform = {name:'unity_WorldToObject[0]',type:GL.FLOAT_VEC4,size:1};
@@ -161,4 +190,27 @@ test('the reflected inverse requirement includes linked instancing and scalar fa
     expect(renderer.hasInstancedEffects).toBe(true);
     expect(handle.needsWorldToObject).toBe(expected);
   }
+});
+test('configures the drawing buffer according to whether the caller needs WebGL readback after composition', () => {
+  const options: WebGLContextAttributes[] = [];
+  const canvas = { getContext: (_:string, args:WebGLContextAttributes) => {
+    options.push(args);
+    return { getContextAttributes:()=>args, getExtension:()=>null };
+  }} as unknown as OffscreenCanvas;
+  new GlMeshRenderer(canvas);
+  new GlMeshRenderer(canvas,true,false,false,false,false);
+  expect(options.map(value=>value.preserveDrawingBuffer)).toEqual([true,false]);
+  expect(options[1]).toMatchObject({alpha:true,premultipliedAlpha:true,depth:false});
+});
+
+test('a strict WebGL2 retry does not create another WebGL1 context', () => {
+  const requested: string[] = [];
+  const canvas = { getContext: (name: string, attributes: WebGLContextAttributes) => {
+    requested.push(name);
+    return name === 'webgl2' ? null : { getContextAttributes: () => attributes };
+  }} as unknown as HTMLCanvasElement;
+  expect(() => new GlMeshRenderer(canvas, true, false, false, 'required')).toThrow('Could not create a WebGL 2 context.');
+  expect(requested).toEqual(['webgl2']);
+  expect(new GlMeshRenderer(canvas, true, false, false, true).api).toBe('webgl');
+  expect(requested.slice(1)).toEqual(['webgl2', 'webgl']);
 });

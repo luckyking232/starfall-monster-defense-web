@@ -1,6 +1,8 @@
 import { UI_PRELUDE_LUA } from './prelude';
+import { randomId } from '../../src/platform/random-id';
+import { ensureLuaWorkerWebAssembly, importVerifiedWorkerScript, LUA_WASM_FALLBACK } from '../lua-worker';
 import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from './battle-hurt-display-optimization';
-import { DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
+import { bindDamagePopupWriter, DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
 import { decodeBattleSnapshot } from './battle-snapshot';
 import { BATTLE_PACKET_LUA, copyRawBattlePacket, takeBattlePacket } from './battle-packet';
 import { BATTLE_STEP_POSE_LUA } from './battle-step-pose';
@@ -53,6 +55,7 @@ export interface LuaEngineLike {
 
 export interface UiHostIo {
   randomSeed?(): number;
+  prepareLuaWorker?(loadFallback: () => Promise<Uint8Array>): Promise<void>;
   loadBytes(path: string): Promise<Uint8Array>;
   createLuaEngine(vendor: Uint8Array, wasm: Uint8Array): Promise<LuaEngineLike>;
 }
@@ -281,6 +284,7 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 
 function defaultIo(runtimeBase: string): UiHostIo {
   return {
+    prepareLuaWorker: ensureLuaWorkerWebAssembly,
     async loadBytes(path: string): Promise<Uint8Array> {
       const url = new URL(path.slice('assets/'.length), runtimeBase);
       if (url.origin !== new URL(runtimeBase).origin) fail('runtime-origin', 'Runtime must share the app origin');
@@ -295,18 +299,8 @@ function defaultIo(runtimeBase: string): UiHostIo {
     async createLuaEngine(vendor: Uint8Array, wasm: Uint8Array): Promise<LuaEngineLike> {
       const scope = globalThis as {
         wasmoon?: { LuaFactory: new (url: string) => { createEngine(options: object): Promise<LuaEngineLike> } };
-        importScripts?: (...urls: string[]) => void;
       };
-      if (typeof scope.importScripts !== 'function') {
-        fail('io-unavailable', 'classic Worker importScripts is required');
-      }
-      const importScripts = scope.importScripts.bind(scope);
-      const vendorUrl = URL.createObjectURL(new Blob([vendor as BlobPart], { type: 'text/javascript' }));
-      try {
-        importScripts(vendorUrl);
-      } finally {
-        URL.revokeObjectURL(vendorUrl);
-      }
+      importVerifiedWorkerScript(vendor);
       if (!scope.wasmoon) fail('io-unavailable', 'wasmoon vendor did not initialise');
       const wasmUrl = URL.createObjectURL(new Blob([wasm as BlobPart], { type: 'application/wasm' }));
       try {
@@ -342,7 +336,7 @@ function allowStagePractice(source: string): string {
 
 export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUiHost {
   const io = options.io ?? defaultIo(options.runtimeBase);
-  const session = crypto.randomUUID();
+  const session = randomId();
   const startedWallClock = Date.now();
   const cleared = new Set<number>();
   const assisted = new Set<number>();
@@ -369,6 +363,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   addProgress(options.assistedStageIds, assisted);
 
   let lua: LuaEngineLike | null = null;
+  let unbindDamageWriter: (() => void) | undefined;
   let dispatch: ((kind: string, a?: unknown, b?: unknown, c?: unknown) => Promise<unknown>) | null = null;
   let disposed = false;
   let nextNodeId = 1;
@@ -693,6 +688,13 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     return out;
   }
 
+  function appendDamagePopup(rootId: number, code: number, unit: number, digits: number, x: number, y: number): void {
+    const tail = opsBuffer.at(-1);
+    if (tail?.op === 'damage-popups' && tail.id === rootId) tail.count++;
+    else pushOp({ op: 'damage-popups', id: rootId, start: damageRows.length / DAMAGE_POPUP_WIDTH, count: 1 });
+    damageRows.push(code, unit, digits, x, y);
+  }
+
   function showHurtNumber(kind: unknown, value: unknown, x: unknown, y: unknown, unit: unknown): boolean {
     if (typeof kind !== 'string' || !Object.hasOwn(DAMAGE_KIND_CODES, kind) || typeof unit !== 'number') return false;
     const hud = windows.get('MiniGameBattleUIWindow');
@@ -702,10 +704,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       const digits = requireNumber(value, 'hurt value');
       const left = requireNumber(x, 'hurt x');
       const top = requireNumber(y, 'hurt y');
-      const tail = opsBuffer.at(-1);
-      if (tail?.op === 'damage-popups' && tail.id === hud.rootId) tail.count++;
-      else pushOp({ op: 'damage-popups', id: hud.rootId, start: damageRows.length / DAMAGE_POPUP_WIDTH, count: 1 });
-      damageRows.push(code, unit, digits, left, top);
+      appendDamagePopup(hud.rootId, code, unit, digits, left, top);
       return true;
     }
     const parent = node(hud.rootId);
@@ -1527,6 +1526,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     if (runtimeManifest.schema !== 'starfall.monster-defense.runtime-input/1') {
       fail('runtime-manifest', 'unexpected runtime manifest schema');
     }
+    await io.prepareLuaWorker?.(() => loadVerified(`assets/runtime/${LUA_WASM_FALLBACK}`,
+      runtimeManifest.files[LUA_WASM_FALLBACK]?.sha256));
     entryPoint = uiManifest.entryPoint;
     if (!WINDOW_DEFS[entryPoint]) fail('ui-manifest', `entry point ${entryPoint} is not a registered window`);
 
@@ -1547,7 +1548,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         const module = name.replace(/\.lua$/, '');
         const source = decoder.decode(bytes);
         const adapted = options.gameplay && module === 'MiniGameBattleHurtNum'
-          ? adaptHurtNumberDisplay(source, options.semanticDamage || options.damageCommands) : source;
+          ? adaptHurtNumberDisplay(source, options.semanticDamage || options.damageCommands, options.damageCommands) : source;
         sources.set(module, options.allUnlocked && module === STAGE_CHOOSER ? allowStagePractice(source) : adapted);
       }),
     );
@@ -1565,6 +1566,14 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     reportStartup(41,'正在启动 Lua 引擎');
     lua = await io.createLuaEngine(vendor, wasm);
     lua.global.set('__HostCall', hostCall);
+    if (options.damageCommands) {
+      unbindDamageWriter = bindDamagePopupWriter(lua.global, (code, uid, digits, x, y) => {
+        const hud = windows.get('MiniGameBattleUIWindow');
+        if (hud?.state !== 'open' || hud.rootId === null) return false;
+        appendDamagePopup(hud.rootId, code, uid, digits, x, y);
+        return true;
+      });
+    }
     await lua.doString(buildWinResConfigLua());
     await lua.doString(UI_PRELUDE_LUA);
     const dispatchFn = lua.global.get('__HostDispatch');
@@ -1994,6 +2003,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       windows.clear();
       if (lua) {
         lua.global.close();
+        unbindDamageWriter?.();
+        unbindDamageWriter = undefined;
         lua = null;
       }
       dispatch = null;

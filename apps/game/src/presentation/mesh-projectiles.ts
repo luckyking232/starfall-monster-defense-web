@@ -1,6 +1,6 @@
 import { GlMeshRenderer, loadBattleImage, type BattleImage, type GlMeshTexture } from './gl-mesh';
 import { GlContextLost, GlContextRecovery } from './gl-context';
-import { stripUnusedEffectNormal } from './effect-shader';
+import { stripUnusedEffectVertexInputs } from './effect-shader';
 import type { NativeModel } from './native-world';
 import type { Point3 } from './orthographic';
 import { evaluateCurve, particleSamples, rotationAxes, type ParticleEmitter, type ParticleSample, type ParticleSpawnCache } from './particle-sampling';
@@ -44,6 +44,7 @@ interface Catalog {
   meshes: Record<string, Mesh>;
   shaders: Record<string, { vertex: string; fragment: string }>;
   materials: Record<string, {
+    name: string;
     shader: string;
     scalars: Record<string, number>;
     vectors: Record<string, number[]>;
@@ -73,9 +74,11 @@ interface ProjectileRequest {
   pending?: Promise<void>;
 }
 
-function projectileGraphics(canvas: HTMLCanvasElement | OffscreenCanvas, batchEffects: boolean, preferWebGL2: boolean) {
+function projectileGraphics(canvas: HTMLCanvasElement | OffscreenCanvas, batchEffects: boolean, preferWebGL2: boolean | 'required',
+  preserveDrawingBuffer: boolean) {
   return {
-    renderer: new GlMeshRenderer(canvas, true, batchEffects, typeof OffscreenCanvas === 'function' && canvas instanceof OffscreenCanvas, preferWebGL2),
+    renderer: new GlMeshRenderer(canvas, true, batchEffects, typeof OffscreenCanvas === 'function' && canvas instanceof OffscreenCanvas,
+      preferWebGL2, preserveDrawingBuffer),
     meshes: new Map<string, ReturnType<GlMeshRenderer['createMesh']>>(),
     materials: new Map<string, Material>(),
     materialLoads: new Map<string, Promise<void>>(),
@@ -92,11 +95,12 @@ const blend = [0, 1, 0x0306, 0x0300, 0x0307, 0x0302, 0x0301, 0x0304, 0x0305, 0x0
 const battleProjection = [750 / (5 * 1334),0,0,0, 0,1/5,0,0, 0,0,0.002,0, 0,0,-0.8,1];
 const battleCamera = [0,0,-100];
 const origin: Vec3 = [0,0,0];
+const unrotatedAxes = rotationAxes(origin);
 let library: Promise<Catalog> | undefined;
 
 function loadCatalog(): Promise<Catalog> {
   library ??= fetch(new URL('mesh-effects.json', root())).then(response => {
-    if (!response.ok) throw new Error('无法读取原生特效材质与网格');
+    if (!response.ok) throw new Error(`无法读取原生特效材质与网格（HTTP ${response.status}）`);
     return response.json() as Promise<Catalog>;
   }).catch(error => {
     library = undefined;
@@ -156,7 +160,8 @@ function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3): M
 function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot: Vec3 | undefined, needsWorldToObject: boolean): DrawPose;
 function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3, needsWorldToObject = true): DrawPose {
   const [sx,sy,sz] = scale;
-  const [axisX,axisY,axisZ] = rotationAxes(rotation);
+  const [axisX,axisY,axisZ] = Object.is(rotation[0],0) && Object.is(rotation[1],0) && Object.is(rotation[2],0)
+    ? unrotatedAxes : rotationAxes(rotation);
   const [x,y,z] = pivot ? position.map((value, axis) => value +
     axisX[axis]! * sx * pivot[0] + axisY[axis]! * sy * pivot[1] + axisZ[axis]! * sz * pivot[2]) as Vec3 : position;
   const pose = [axisX[0]*sx,axisX[1]*sx,axisX[2]*sx,0,
@@ -198,9 +203,9 @@ function samePoint(a: Point3, b: Point3): boolean {
 
 function drawPose(layer: SourceLayer, world: MatrixPose, sample: ParticleSample, delta: Vec3,
   needsWorldToObject: boolean, billboardLengths?: Vec3): DrawPose {
-  const worldPosition = applyPoint(world.pose, sample.position);
-  for (let i = 0; i < 3; i++) worldPosition[i] = worldPosition[i]! + delta[i]!;
   if (billboardLengths) {
+    const worldPosition = applyPoint(world.pose, sample.position);
+    for (let i = 0; i < 3; i++) worldPosition[i] = worldPosition[i]! + delta[i]!;
     const size = sample.size.map((value, i) => value * billboardLengths[i]!) as Vec3;
     const rotation: Vec3 = [...sample.rotation];
     if (layer.mode === 1) {
@@ -258,12 +263,12 @@ export class MeshProjectiles {
   constructor(width: number, height: number, private readonly group: 'battle' | 'loading',
     private readonly callbacks: {restored?: () => void; fail: (reason: unknown) => void},
     private readonly canvas: HTMLCanvasElement | OffscreenCanvas = document.createElement('canvas'),
-    private readonly batchEffects = false, private readonly preferWebGL2 = false, shareParticleAges = false,
-    private readonly omitUnusedEffectInverse = false) {
+    private readonly batchEffects = false, private readonly preferWebGL2: boolean | 'required' = false, shareParticleAges = false,
+    private readonly omitUnusedEffectInverse = false, private readonly preserveDrawingBuffer = true) {
     this.canvas.width = width;
     this.canvas.height = height;
     this.ageSamples = shareParticleAges ? new ParticleAgeCache() : undefined;
-    this.graphics = projectileGraphics(canvas, batchEffects, preferWebGL2);
+    this.graphics = projectileGraphics(canvas, batchEffects, preferWebGL2, preserveDrawingBuffer);
     this.recovery = new GlContextRecovery(canvas, this.renderer.gl, () => this.renderer.invalidate(), this.restore);
   }
 
@@ -280,7 +285,7 @@ export class MeshProjectiles {
 
   private readonly restore = () => {
     try {
-      this.graphics = projectileGraphics(this.canvas, this.batchEffects, this.preferWebGL2);
+      this.graphics = projectileGraphics(this.canvas, this.batchEffects, this.preferWebGL2, this.preserveDrawingBuffer);
       const request = this.requested;
       // Pending callers already wait for this context and retain their own error handling.
       const rebuilding = request?.prepared ? this.loadWhenAvailable(request) : Promise.resolve();
@@ -365,15 +370,22 @@ export class MeshProjectiles {
       const [src, dst] = material.blend;
       if (dst === 1) additive.add(key);
       const cull = material.cull === 1 ? 'front' : material.cull === 2 ? 'back' : undefined;
-      const ready = await renderer.createMaterial({
-        vertexShader: this.omitUnusedEffectInverse ? stripUnusedEffectNormal(program.vertex, program.fragment) : program.vertex,
-        fragmentShader: program.fragment, textures: materialTextures(catalog, key),
-        uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
-          _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
-        blend: { src: blend[src]!, dst: blend[dst]! },
-        ...(cull ? { cull } : {}),
-      });
-      materials.set(key, ready);
+      const vertexShader = stripUnusedEffectVertexInputs(program.vertex, program.fragment);
+      try {
+        const ready = await renderer.createMaterial({
+          vertexShader,
+          fragmentShader: program.fragment, textures: materialTextures(catalog, key),
+          uniforms: { _ImageExporterRenderShaderBlendMASK: 0, _WorldSpaceLightPos0: [0,0,0,0],
+            _ClipBox: [0,0,0,0], ...material.scalars, ...material.vectors },
+          blend: { src: blend[src]!, dst: blend[dst]! },
+          ...(cull ? { cull } : {}),
+        });
+        materials.set(key, ready);
+      } catch (cause) {
+        if (this.group !== 'loading' || cause instanceof GlContextLost) throw cause;
+        const details = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`${material.name} (${material.shader})：${details}`, { cause });
+      }
     })().finally(() => materialLoads.delete(key));
     materialLoads.set(key, load);
     return load;
@@ -429,7 +441,7 @@ export class MeshProjectiles {
     return layers;
   }
 
-  layers(models: readonly NativeModel[], seconds: number): Layer[] {
+  layers(models: readonly NativeModel[], seconds: number, slots?: Layer[]): Layer[] {
     const { draws, live } = this;
     const { prefabs, cameras, additive, meshes, materials } = this.graphics;
     draws.length = 0;
@@ -451,14 +463,37 @@ export class MeshProjectiles {
       for (const [index, layer] of layers.entries()) {
         const world = poses[index]!;
         const command = (mesh: string, material: string, pose: DrawPose, color: number[], particle?: ParticleSample) => {
-          draws.push({ order: model.order + layer.order, depth: pose.pose[14]! + (layer.sortingFudge ?? 0),
-            additive: additive.has(material),
-            command: { mesh: meshes.get(mesh)!, material: materials.get(material)!,
+          const order = model.order + layer.order, depth = pose.pose[14]! + (layer.sortingFudge ?? 0);
+          const useAdditive = additive.has(material), meshHandle = meshes.get(mesh)!, materialHandle = materials.get(material)!;
+          const slot = slots?.[draws.length];
+          if (slot) {
+            slot.order = order;
+            slot.depth = depth;
+            slot.additive = useAdditive;
+            const draw = slot.command;
+            draw.mesh = meshHandle;
+            draw.material = materialHandle;
+            draw.objectToWorld = pose.pose;
+            draw.worldToObject = pose.inverse;
+            draw.viewProjection = viewProjection;
+            draw.cameraPosition = cameraPosition;
+            draw.time = time;
+            draw.vertexColor = color;
+            draw.uvRect = particle?.uv;
+            draw.custom1 = particle?.custom1;
+            draws.push(slot);
+            return;
+          }
+          const row = { order, depth, additive:useAdditive,
+            command: { mesh: meshHandle, material: materialHandle,
               objectToWorld: pose.pose, worldToObject: pose.inverse, viewProjection, cameraPosition,
               time, vertexColor: color,
-              ...(particle?.uv ? { uvRect: particle.uv } : {}), ...(particle?.custom1 ? { custom1: particle.custom1 } : {}),
+              ...(slots || particle?.uv ? { uvRect: particle?.uv } : {}),
+              ...(slots || particle?.custom1 ? { custom1: particle?.custom1 } : {}),
             },
-          });
+          };
+          slots?.push(row);
+          draws.push(row);
         };
         const emitter = layer.particle;
         if (!emitter) {
