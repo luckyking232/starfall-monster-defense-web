@@ -480,7 +480,8 @@ export class MeshProjectiles {
             command: { mesh: meshHandle, material: materialHandle,
               objectToWorld: pose.pose, worldToObject: pose.inverse, viewProjection, cameraPosition,
               time, vertexColor: color,
-              ...(particle?.uv ? { uvRect: particle.uv } : {}), ...(particle?.custom1 ? { custom1: particle.custom1 } : {}),
+              ...(slots || particle?.uv ? { uvRect: particle?.uv } : {}),
+              ...(slots || particle?.custom1 ? { custom1: particle?.custom1 } : {}),
             },
           };
           slots?.push(row);
