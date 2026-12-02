@@ -55,32 +55,42 @@ local function newPoseJournal(starts, originalOwners, audit)
     local uid=activeBullets[bullet]
     if uid then pendingBullets[uid]=bullet end
   end
-  local function capture(data,scene,control,background,seconds)
+  local function capture(data,scene,control,background,seconds,borrowSource)
     local frame={curFixedFrame=control.curFixedFrame,isPause=control.isPause}
     local stage={stageId=data.stageId,killEnemyCount=data.killEnemyCount,curLevel=data.curLevel,
       curExp=data.curExp,selfHp=data.selfHp,selfMaxHp=data.selfMaxHp,speedIndex=data.speedIndex,
       pixelsPerUnit=scene.pixelsPerUnit,curMonsterWave=scene.curMonsterWave}
     local batch={frame=frame,stage=stage,seconds=seconds,background=background and background.instance,
       models={},units={},bullets={},effects=pendingEffects}
+    if borrowSource then
+      -- This batch is encoded synchronously, before the next Lua mutation.
+      batch.owners,batch.starts=originalOwners,starts
+    end
     counters.frames=counters.frames+1
     for instance,model in pairs(pendingModels) do
       counters.models=counters.models+1
-      local t=model.transform
-      local parent=originalOwners[t.parent]
-      batch.models[instance]={parent=parent and parent.instance,localPosition=vec(t.localPosition),
-        localScale=vec(t.localScale),right=vec(t.right),worldPath=model.worldPath,animation=model.animation,
-        animationTime=model.animationTime,bornFrame=model.bornFrame,clipStart=starts[model],
-        destroyed=model.destroyed,visible=model.visible,flipped=model.flipped,order=model.order}
+      if borrowSource then
+        batch.models[instance]=model
+      else
+        local t=model.transform
+        local parent=originalOwners[t.parent]
+        batch.models[instance]={parent=parent and parent.instance,localPosition=vec(t.localPosition),
+          localScale=vec(t.localScale),right=vec(t.right),worldPath=model.worldPath,animation=model.animation,
+          animationTime=model.animationTime,bornFrame=model.bornFrame,clipStart=starts[model],
+          destroyed=model.destroyed,visible=model.visible,flipped=model.flipped,order=model.order}
+      end
     end
     for uid,unit in pairs(pendingUnits) do
       counters.units=counters.units+1
       batch.units[uid]=unit and unit.id and not unit:IsDestroy() and
-        {uid=uid,id=unit.id,position=vec(unit.position),camp=unit.camp,curState=unit.curState,isFlip=unit.isFlip,
-          model=unit.model and unit.model.instance,modelTimeScale=unit.modelTimeScale} or false
+        (borrowSource and unit or {uid=uid,id=unit.id,position=vec(unit.position),camp=unit.camp,
+          curState=unit.curState,isFlip=unit.isFlip,model=unit.model and unit.model.instance,
+          modelTimeScale=unit.modelTimeScale}) or false
     end
     for uid,bullet in pairs(pendingBullets) do
       counters.bullets=counters.bullets+1
-      batch.bullets[uid]=bullet and {uid=uid,position=vec(bullet.position),model=bullet.model and bullet.model.instance} or false
+      batch.bullets[uid]=bullet and (borrowSource and bullet or
+        {uid=uid,position=vec(bullet.position),model=bullet.model and bullet.model.instance}) or false
     end
     for _ in pairs(pendingEffects) do counters.effects=counters.effects+1 end
     pendingUnits,pendingBullets,pendingModels,pendingEffects={},{},{},{}
