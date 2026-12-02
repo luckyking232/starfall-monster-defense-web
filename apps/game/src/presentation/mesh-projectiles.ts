@@ -92,6 +92,7 @@ const blend = [0, 1, 0x0306, 0x0300, 0x0307, 0x0302, 0x0301, 0x0304, 0x0305, 0x0
 const battleProjection = [750 / (5 * 1334),0,0,0, 0,1/5,0,0, 0,0,0.002,0, 0,0,-0.8,1];
 const battleCamera = [0,0,-100];
 const origin: Vec3 = [0,0,0];
+const unrotatedAxes = rotationAxes(origin);
 let library: Promise<Catalog> | undefined;
 
 function loadCatalog(): Promise<Catalog> {
@@ -156,7 +157,8 @@ function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3): M
 function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot: Vec3 | undefined, needsWorldToObject: boolean): DrawPose;
 function transform(position: Vec3, scale: Vec3, rotation: Vec3, pivot?: Vec3, needsWorldToObject = true): DrawPose {
   const [sx,sy,sz] = scale;
-  const [axisX,axisY,axisZ] = rotationAxes(rotation);
+  const [axisX,axisY,axisZ] = Object.is(rotation[0],0) && Object.is(rotation[1],0) && Object.is(rotation[2],0)
+    ? unrotatedAxes : rotationAxes(rotation);
   const [x,y,z] = pivot ? position.map((value, axis) => value +
     axisX[axis]! * sx * pivot[0] + axisY[axis]! * sy * pivot[1] + axisZ[axis]! * sz * pivot[2]) as Vec3 : position;
   const pose = [axisX[0]*sx,axisX[1]*sx,axisX[2]*sx,0,
@@ -198,9 +200,9 @@ function samePoint(a: Point3, b: Point3): boolean {
 
 function drawPose(layer: SourceLayer, world: MatrixPose, sample: ParticleSample, delta: Vec3,
   needsWorldToObject: boolean, billboardLengths?: Vec3): DrawPose {
-  const worldPosition = applyPoint(world.pose, sample.position);
-  for (let i = 0; i < 3; i++) worldPosition[i] = worldPosition[i]! + delta[i]!;
   if (billboardLengths) {
+    const worldPosition = applyPoint(world.pose, sample.position);
+    for (let i = 0; i < 3; i++) worldPosition[i] = worldPosition[i]! + delta[i]!;
     const size = sample.size.map((value, i) => value * billboardLengths[i]!) as Vec3;
     const rotation: Vec3 = [...sample.rotation];
     if (layer.mode === 1) {
