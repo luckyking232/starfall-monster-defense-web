@@ -8,6 +8,7 @@ interface EventCue { samples?:Sample[]; duration?:number; loop?:number[]; stop?:
 const effects: Record<string,EventCue> = evidence.effects;
 const hz=evidence.clockHz;
 const asset=(file:string)=>assetUrl('audio/'+file).href;
+const audioGestures = ['pointerdown', 'pointerup', 'touchend', 'keydown'] as const;
 
 function musicCue(): GameAudioMusicCue {
   return { id:'bgm', layers:evidence.music.layers.map(l=>({ url:asset(l.file), startOffsetSeconds:l.start/hz,
@@ -17,12 +18,16 @@ function musicCue(): GameAudioMusicCue {
 export class BattleAudio {
   private readonly player=new GameAudio({onError:this.report});
   private readonly loops=new Map<string,Set<number>>();
-  private readonly onGesture=()=>{void this.player.unlock().catch(this.report);};
+  private readonly onGesture = (event: Event) => {
+    // Mouse presses activate on down; touch and pen activate on release.
+    if (event.type === 'pointerdown' && (event as PointerEvent).pointerType !== 'mouse') return;
+    if (event.type === 'pointerup' && (event as PointerEvent).pointerType === 'mouse') return;
+    void this.player.unlock().catch(this.report);
+  };
   private report(error:unknown):void { console.warn('战斗声音播放失败',error); }
 
   constructor() {
-    document.addEventListener('pointerdown',this.onGesture,{capture:true});
-    document.addEventListener('keydown',this.onGesture,{capture:true});
+    for (const event of audioGestures) document.addEventListener(event, this.onGesture, { capture:true, passive:true });
   }
 
   prepareMusic(): Promise<void> { return this.player.prepareMusic(musicCue()); }
@@ -70,8 +75,7 @@ export class BattleAudio {
   setVolumes(music: number, effects: number): void { this.player.setVolumes(music / 100, effects / 100); }
   clear():void { this.loops.clear(); this.player.stopAll(); }
   dispose():void {
-    document.removeEventListener('pointerdown',this.onGesture,true);
-    document.removeEventListener('keydown',this.onGesture,true);
+    for (const event of audioGestures) document.removeEventListener(event, this.onGesture, true);
     void this.player.dispose().catch(this.report);
   }
 }

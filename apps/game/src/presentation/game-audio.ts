@@ -105,8 +105,6 @@ export class GameAudio {
   private readonly loadBytes;
   private sceneLoads = new AbortController();
   private context: PlaybackContext | null = null;
-  private contextWork = Promise.resolve();
-  private unlocking: Promise<void> | null = null;
   private closing: Promise<void> | null = null;
   private unlocked = false;
   private backgrounded: boolean;
@@ -157,17 +155,15 @@ export class GameAudio {
 
   /** Call directly from a trusted pointer or keyboard event. */
   async unlock(): Promise<void> {
+    if (this.closing || this.backgrounded) return;
+    const context = this.contextForPlayback();
+    if (this.unlocked && context.state === 'running') return;
+    // A previous resume can stay pending until a fresh gesture calls resume again.
+    if (context.state !== 'running') await context.resume();
     if (this.closing) return;
-    if (this.unlocked) return this.syncVisibility();
-    if (!this.unlocking) {
-      const context = this.contextForPlayback();
-      this.unlocking = context.resume().then(() => {
-        if (this.closing) return;
-        this.unlocked = true;
-        return this.syncVisibility();
-      }).finally(() => { this.unlocking = null; });
-    }
-    await this.unlocking;
+    this.unlocked = true;
+    if (this.backgrounded) return this.setBackgrounded(true);
+    await this.startQueuedVoices();
   }
 
   async play(cue: GameAudioCue): Promise<void> {
@@ -242,9 +238,19 @@ export class GameAudio {
     }
   }
 
-  setBackgrounded(hidden: boolean): Promise<void> {
+  async setBackgrounded(hidden: boolean): Promise<void> {
     this.backgrounded = hidden;
-    return this.syncVisibility();
+    const context = this.context;
+    if (!context || !this.unlocked || this.closing) return;
+    if (hidden) {
+      if (context.state === 'running') await context.suspend();
+      // The player may already have returned while suspension was in flight.
+      if (!this.backgrounded && !this.closing) await this.unlock();
+    } else if (context.state !== 'running') {
+      await this.unlock();
+    } else {
+      await this.startQueuedVoices();
+    }
   }
 
   stopAll(): void {
@@ -258,7 +264,7 @@ export class GameAudio {
 
   dispose(): Promise<void> {
     if (!this.closing) {
-      this.closing = this.contextWork.then(async () => {
+      this.closing = Promise.resolve().then(async () => {
         if (this.context && this.context.state !== 'closed') await this.context.close();
       });
       this.visibility?.removeEventListener('visibilitychange', this.onVisibility);
@@ -269,23 +275,11 @@ export class GameAudio {
     return this.closing;
   }
 
-  private syncVisibility(): Promise<void> {
-    const next = this.contextWork.then(async () => {
-      const context = this.context;
-      if (!context || !this.unlocked || this.closing) return;
-      if (this.backgrounded) {
-        if (context.state === 'running') await context.suspend();
-      } else if (context.state !== 'running') {
-        await context.resume();
-      }
-    });
-    this.contextWork = next.catch(() => undefined);
-    return next.then(async () => {
-      if (!this.canPlay()) return;
-      await Promise.all([...this.voices.values()].map((voice) =>
-        this.start(voice).catch((error: unknown) => this.options.onError?.(error)),
-      ));
-    });
+  private async startQueuedVoices(): Promise<void> {
+    if (!this.canPlay()) return;
+    await Promise.all([...this.voices.values()].map((voice) =>
+      this.start(voice).catch((error: unknown) => this.options.onError?.(error)),
+    ));
   }
 
   private canPlay(): boolean {

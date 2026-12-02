@@ -63,6 +63,22 @@ function createAudio() {
   };
 }
 
+function pointer(kind: 'pointerdown' | 'pointerup', pointerType: 'mouse' | 'touch') {
+  return Object.assign(new Event(kind), {pointerType});
+}
+
+function createBattleAudio() {
+  const context = new TestContext();
+  const document = Object.assign(new TestDocument(), {baseURI:'http://game.test/'});
+  vi.stubGlobal('document',document);
+  vi.stubGlobal('AudioContext',function () { return context; });
+  vi.stubGlobal('fetch',vi.fn(async () => new Response(new ArrayBuffer(8))));
+  const audio = new BattleAudio();
+  const queueMusic = () => audio.handle({name:'audio-play',id:1,kind:'bgm',path:'event:/bgm/bgm_btl/bgm_btl_b02_112bpm'});
+  const dispose = () => { audio.dispose(); vi.unstubAllGlobals(); };
+  return {context,document,queueMusic,dispose};
+}
+
 describe('GameAudio', () => {
   it('routes active attack sounds and layered music through independent volume controls', async () => {
     const { context, audio } = createAudio();
@@ -158,6 +174,55 @@ describe('GameAudio', () => {
     expect(context.sources[0]?.start).toHaveBeenCalledOnce();
     expect(context.sources[0]?.loop).toBe(true);
     await audio.dispose();
+  });
+
+  it('starts a new resume in a later gesture while the first attempt remains pending', async () => {
+    const {audio,context} = createAudio();
+    let finishFirst!: () => void;
+    context.resume.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }));
+    await audio.play(firstBgm);
+    const first = audio.unlock();
+    try {
+      expect(context.resume).toHaveBeenCalledOnce();
+      expect(context.sources).toHaveLength(0);
+      const second = audio.unlock();
+      expect(context.resume).toHaveBeenCalledTimes(2);
+      await second;
+      expect(context.sources[0]?.start).toHaveBeenCalledOnce();
+      finishFirst();
+      await first;
+      expect(context.sources).toHaveLength(1);
+    } finally {
+      finishFirst?.();
+      await first;
+      await audio.dispose();
+    }
+  });
+
+  it('waits for touch pointerup before resuming synchronously and playing queued battle music', async () => {
+    const {context,document,queueMusic,dispose} = createBattleAudio();
+    try {
+      queueMusic();
+      document.dispatchEvent(pointer('pointerdown','touch'));
+      expect(context.resume).not.toHaveBeenCalled();
+      expect(context.sources).toHaveLength(0);
+
+      document.dispatchEvent(pointer('pointerup','touch'));
+      expect(context.resume).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(context.sources.map(source=>source.start.mock.calls.length)).toEqual([1,1]));
+    } finally { dispose(); }
+    await vi.waitFor(() => expect(context.close).toHaveBeenCalledOnce());
+    expect(context.sources.map(source=>source.stop.mock.calls.length)).toEqual([1,1]);
+  });
+
+  it('resumes synchronously from touchend when a legacy browser supplies no pointer events', async () => {
+    const {context,document,queueMusic,dispose} = createBattleAudio();
+    try {
+      queueMusic();
+      document.dispatchEvent(new Event('touchend'));
+      expect(context.resume).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(context.sources.map(source=>source.start.mock.calls.length)).toEqual([1,1]));
+    } finally { dispose(); }
   });
 
   it('replaces BGM and lets multiple independently stoppable SFX share one decoded buffer', async () => {
@@ -258,7 +323,7 @@ describe('GameAudio', () => {
     const audio = new BattleAudio();
     const path = 'event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000118_tianfu';
     try {
-      document.dispatchEvent(new Event('pointerdown'));
+      document.dispatchEvent(pointer('pointerdown','mouse'));
       await vi.waitFor(() => expect(context.state).toBe('running'));
       for (let id = 507; id <= 542; id++) {
         audio.handle({ name: 'audio-play', id, kind: 'sfx', path, frame: 3333, emitter: id + 400 });
@@ -309,7 +374,7 @@ describe('GameAudio', () => {
     try {
       let finish!: (buffer: AudioBuffer) => void;
       context.decodeAudioData.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-      document.dispatchEvent(new Event('pointerdown'));
+      document.dispatchEvent(pointer('pointerdown','mouse'));
       await vi.waitFor(() => expect(context.state).toBe('running'));
       const prefix = 'event:/sfx/sfx_btl/MiniGame022/MiniGame022_10000101_tianfu_';
       audio.handle({name: 'audio-play', id: 1, kind: 'sfx', path: prefix + 'loop', frame: 1});
@@ -347,6 +412,30 @@ describe('GameAudio', () => {
     expect(context.state).toBe('running');
     expect(context.sources[2]?.playbackRate.value).toBe(2);
     await audio.dispose();
+  });
+
+  it('uses a fresh gesture to recover interrupted playback while a foreground resume is pending', async () => {
+    const {audio,context,document} = createAudio();
+    let finishForeground!: () => void;
+    try {
+      await audio.unlock();
+      document.setHidden(true);
+      await vi.waitFor(() => expect(context.state).toBe('suspended'));
+      await audio.play(firstBgm);
+      context.state = 'interrupted' as AudioContextState;
+      context.resume.mockImplementationOnce(() => new Promise(resolve => { finishForeground = resolve; }));
+      document.setHidden(false);
+      await vi.waitFor(() => expect(context.resume).toHaveBeenCalledTimes(2));
+      expect(context.sources).toHaveLength(0);
+
+      const gesture = audio.unlock();
+      expect(context.resume).toHaveBeenCalledTimes(3);
+      await gesture;
+      expect(context.sources[0]?.start).toHaveBeenCalledOnce();
+    } finally {
+      finishForeground?.();
+      await audio.dispose();
+    }
   });
 
   it('schedules all music layers against the same context time with independent sample offsets and loops', async () => {
