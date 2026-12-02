@@ -1,6 +1,6 @@
 import { UI_PRELUDE_LUA } from './prelude';
 import { adaptHurtNumberDisplay, bufferedTransition, shiftHurtNumberStack } from './battle-hurt-display-optimization';
-import { DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
+import { bindDamagePopupWriter, DAMAGE_KIND_CODES, DAMAGE_POPUP_NAMES, DAMAGE_POPUP_WIDTH } from './damage-popup-packet';
 import { decodeBattleSnapshot } from './battle-snapshot';
 import { BATTLE_PACKET_LUA, copyRawBattlePacket, takeBattlePacket } from './battle-packet';
 import { BATTLE_STEP_POSE_LUA } from './battle-step-pose';
@@ -369,6 +369,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
   addProgress(options.assistedStageIds, assisted);
 
   let lua: LuaEngineLike | null = null;
+  let unbindDamageWriter: (() => void) | undefined;
   let dispatch: ((kind: string, a?: unknown, b?: unknown, c?: unknown) => Promise<unknown>) | null = null;
   let disposed = false;
   let nextNodeId = 1;
@@ -693,6 +694,13 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     return out;
   }
 
+  function appendDamagePopup(rootId: number, code: number, unit: number, digits: number, x: number, y: number): void {
+    const tail = opsBuffer.at(-1);
+    if (tail?.op === 'damage-popups' && tail.id === rootId) tail.count++;
+    else pushOp({ op: 'damage-popups', id: rootId, start: damageRows.length / DAMAGE_POPUP_WIDTH, count: 1 });
+    damageRows.push(code, unit, digits, x, y);
+  }
+
   function showHurtNumber(kind: unknown, value: unknown, x: unknown, y: unknown, unit: unknown): boolean {
     if (typeof kind !== 'string' || !Object.hasOwn(DAMAGE_KIND_CODES, kind) || typeof unit !== 'number') return false;
     const hud = windows.get('MiniGameBattleUIWindow');
@@ -702,10 +710,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       const digits = requireNumber(value, 'hurt value');
       const left = requireNumber(x, 'hurt x');
       const top = requireNumber(y, 'hurt y');
-      const tail = opsBuffer.at(-1);
-      if (tail?.op === 'damage-popups' && tail.id === hud.rootId) tail.count++;
-      else pushOp({ op: 'damage-popups', id: hud.rootId, start: damageRows.length / DAMAGE_POPUP_WIDTH, count: 1 });
-      damageRows.push(code, unit, digits, left, top);
+      appendDamagePopup(hud.rootId, code, unit, digits, left, top);
       return true;
     }
     const parent = node(hud.rootId);
@@ -1547,7 +1552,7 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
         const module = name.replace(/\.lua$/, '');
         const source = decoder.decode(bytes);
         const adapted = options.gameplay && module === 'MiniGameBattleHurtNum'
-          ? adaptHurtNumberDisplay(source, options.semanticDamage || options.damageCommands) : source;
+          ? adaptHurtNumberDisplay(source, options.semanticDamage || options.damageCommands, options.damageCommands) : source;
         sources.set(module, options.allUnlocked && module === STAGE_CHOOSER ? allowStagePractice(source) : adapted);
       }),
     );
@@ -1565,6 +1570,14 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
     reportStartup(41,'正在启动 Lua 引擎');
     lua = await io.createLuaEngine(vendor, wasm);
     lua.global.set('__HostCall', hostCall);
+    if (options.damageCommands) {
+      unbindDamageWriter = bindDamagePopupWriter(lua.global, (code, uid, digits, x, y) => {
+        const hud = windows.get('MiniGameBattleUIWindow');
+        if (hud?.state !== 'open' || hud.rootId === null) return false;
+        appendDamagePopup(hud.rootId, code, uid, digits, x, y);
+        return true;
+      });
+    }
     await lua.doString(buildWinResConfigLua());
     await lua.doString(UI_PRELUDE_LUA);
     const dispatchFn = lua.global.get('__HostDispatch');
@@ -1994,6 +2007,8 @@ export function createOriginalUiHost(options: OriginalUiHostOptions): OriginalUi
       windows.clear();
       if (lua) {
         lua.global.close();
+        unbindDamageWriter?.();
+        unbindDamageWriter = undefined;
         lua = null;
       }
       dispatch = null;

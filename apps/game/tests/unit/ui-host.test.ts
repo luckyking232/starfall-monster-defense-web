@@ -1731,10 +1731,16 @@ test('compact damage popups emit ordered anchors without Worker node trees or pl
     const from = collector.byType('ops').length;
     await lua.doString(`
       local target={uid=17654, UIPosition={x=291.9,y=383.9}, cachedDisplayHurtTips={}}
+      local hostCall = __HostCall
+      __HostCall = function(name,...)
+        assert(name ~= 'battle.hurt.show', 'numeric popups crossed the generic string dispatch')
+        return hostCall(name,...)
+      end
       MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_HURT,-136.9,target)
       __HostCall('obj.set',__HostCall('hud.root'),'x',0)
       MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.CRI_HURT,389,target)
       MiniGameBattleHurtNum.ShowHurtNum(HURT_NUM_ENUM.NOR_TREATMENT,122,target)
+      __HostCall = hostCall
       return #target.cachedDisplayHurtTips
     `).then(count => expect(count).toBe(0));
     await host.present(851, host.session, { kind: 'tick', ms: 0 });
